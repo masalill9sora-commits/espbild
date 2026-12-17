@@ -1,0 +1,81 @@
+name: Build StandKnife ESP
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract and show archive contents
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Filter "*.zip" | Select-Object -First 1
+          if (-not $zip) { Write-Error "No zip found"; exit 1 }
+          New-Item -ItemType Directory -Force -Path src_extracted | Out-Null
+          tar -xf $zip.FullName -C src_extracted
+          Write-Host "=== TREE ==="
+          Get-ChildItem -Recurse src_extracted | Select-Object FullName
+          Write-Host "=== README / NOTES ==="
+          Get-ChildItem -Recurse src_extracted -Include *.md,*.txt | ForEach-Object {
+            Write-Host "----- $($_.FullName) -----"
+            Get-Content $_.FullName -Raw
+          }
+
+      - name: Detect project type
+        shell: pwsh
+        run: |
+          $base = "src_extracted"
+          $sln = Get-ChildItem -Path $base -Filter *.sln -Recurse -File | Select-Object -First 1
+          $vcx = Get-ChildItem -Path $base -Filter *.vcxproj -Recurse -File | Select-Object -First 1
+          $cmake = Get-ChildItem -Path $base -Filter CMakeLists.txt -Recurse -File | Select-Object -First 1
+          if ($sln) {
+            "PROJECT_TYPE=sln" >> $env:GITHUB_ENV
+            "PROJECT_PATH=$($sln.FullName)" >> $env:GITHUB_ENV
+            Write-Host "SLN: $($sln.FullName)"
+          } elseif ($vcx) {
+            "PROJECT_TYPE=vcxproj" >> $env:GITHUB_ENV
+            "PROJECT_PATH=$($vcx.FullName)" >> $env:GITHUB_ENV
+            Write-Host "VCXPROJ: $($vcx.FullName)"
+          } elseif ($cmake) {
+            "PROJECT_TYPE=cmake" >> $env:GITHUB_ENV
+            "PROJECT_PATH=$($cmake.DirectoryName)" >> $env:GITHUB_ENV
+            Write-Host "CMAKE: $($cmake.FullName)"
+          } else {
+            "PROJECT_TYPE=none" >> $env:GITHUB_ENV
+            Write-Host "No .sln / .vcxproj / CMakeLists.txt found"
+            Get-ChildItem -Path $base -Include *.cpp,*.c,*.h,*.hpp -Recurse -File | Select-Object FullName
+          }
+
+      - name: Setup MSBuild
+        if: env.PROJECT_TYPE == 'sln' || env.PROJECT_TYPE == 'vcxproj'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build via MSBuild x64
+        if: env.PROJECT_TYPE == 'sln' || env.PROJECT_TYPE == 'vcxproj'
+        shell: pwsh
+        run: msbuild "$env:PROJECT_PATH" /p:Configuration=Release /p:Platform=x64 /m /verbosity:minimal
+
+      - name: Build via CMake
+        if: env.PROJECT_TYPE == 'cmake'
+        shell: pwsh
+        run: |
+          cmake -S "$env:PROJECT_PATH" -B cmake_build -DCMAKE_BUILD_TYPE=Release
+          cmake --build cmake_build --config Release
+
+      - name: Upload built files
+        if: env.PROJECT_TYPE != 'none'
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-build
+          path: |
+            src_extracted/**/*.exe
+            src_extracted/**/*.dll
+            cmake_build/**/*.exe
+            cmake_build/**/*.dll
