@@ -13,23 +13,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract archive
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem -Filter "*.zip" | Select-Object -First 1
-          if (-not $zip) { Write-Error "No zip found"; exit 1 }
-          New-Item -ItemType Directory -Force -Path src_extracted | Out-Null
-          tar -xf $zip.FullName -C src_extracted
-          Write-Host "=== BAT FILES ==="
-          Get-ChildItem -Recurse src_extracted -Filter *.bat | ForEach-Object {
-            Write-Host "----- $($_.FullName) -----"
-            Get-Content $_.FullName -Raw
-          }
-
       - name: Patch bat files (remove hardcoded vcvars)
         shell: pwsh
         run: |
-          Get-ChildItem -Recurse src_extracted -Filter *.bat | ForEach-Object {
+          Get-ChildItem -Recurse -Filter *.bat | ForEach-Object {
             $content = Get-Content $_.FullName -Raw
             $patched = $content -replace '(?im)^\s*(call|@call)\s+.*vcvars64\.bat.*$', 'echo [CI] vcvars already initialized'
             Set-Content -Path $_.FullName -Value $patched -Encoding ASCII
@@ -43,32 +30,33 @@ jobs:
       - name: Build ESP (skesp.dll)
         shell: cmd
         run: |
-          cd src_extracted\esp
+          cd esp
           call build_esp.bat
 
       - name: Build ManualMapper (manualmapper.exe)
         shell: cmd
         run: |
-          cd src_extracted\manualmapper
+          cd manualmapper
           call build_mapper.bat
 
       - name: Build ICall (skicall.dll)
         shell: cmd
         run: |
-          cd src_extracted\icall
+          cd icall
           call build_icall.bat
 
       - name: Collect outputs and create inject.bat
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          $files = Get-ChildItem -Recurse src_extracted -Include *.dll,*.exe -File
+          $files = Get-ChildItem -Recurse -Include *.dll,*.exe -File
           foreach ($f in $files) {
-            Copy-Item $f.FullName -Destination out -Force
-            Write-Host "Collected: $($f.FullName)"
+            if ($f.FullName -notmatch '\\out\\') {
+              Copy-Item $f.FullName -Destination out -Force
+              Write-Host "Collected: $($f.FullName)"
+            }
           }
           Set-Content -Path out\inject.bat -Value "@echo off`r`nmanualmapper.exe skesp.dll StandKnife.exe`r`npause" -Encoding ASCII
-          Write-Host "=== OUT FOLDER ==="
           Get-ChildItem out | Select-Object Name, Length
 
       - name: Upload artifacts
