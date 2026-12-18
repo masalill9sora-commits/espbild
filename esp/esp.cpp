@@ -1,7 +1,7 @@
 // ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: dynamic icall resolver with diagnostics, background scans,
-// batched root processing, single-instance mutex, SEH guards.
+// Patched: dynamic icall resolver (ASCII + UTF-16 names), background scans,
+// batched root processing, single-instance mutex, SEH guards, throttled updates.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -55,6 +55,8 @@ static void read_wstr(void* strObj, char* out, int cap) {
 struct IcallEnt { char* name; uintptr_t stub; };
 static IcallEnt* g_ent = 0;
 static int g_nent = 0;
+static uintptr_t g_occ[64];
+static int g_nocc = 0;
 
 static int is_readable(DWORD prot) {
     if (prot & PAGE_GUARD) return 0;
@@ -84,9 +86,20 @@ static int is_ascii_str(uintptr_t va, char* buf, int cap) {
     }
 }
 
-static int is_cstr_ptr(uintptr_t va, char* buf, int cap) {
-    if (!is_ascii_str(va, buf, cap)) return 0;
-    return (strstr(buf, "::") != 0);
+// Reads either a raw ASCII C-string or an Il2CppString* (UTF-16 at +0x14)
+static int read_name_ptr(uintptr_t va, char* out, int cap) {
+    out[0] = 0;
+    if (va < 0x10000) return 0;
+    if (is_ascii_str(va, out, cap)) return 1;
+
+    char tmp[256];
+    read_wstr((void*)va, tmp, sizeof(tmp));
+    if (tmp[0] && strlen(tmp) >= 3) {
+        strncpy(out, tmp, cap - 1);
+        out[cap - 1] = 0;
+        return 1;
+    }
+    return 0;
 }
 
 static int looks_like_stub(uintptr_t va) {
@@ -110,7 +123,7 @@ static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int*
     for (int i = 0; i < 20000; i++) {
         uintptr_t v = 0;
         if (!safe_read((void*)(start - 8), &v, 8)) break;
-        if (!is_ascii_str(v, cb, sizeof(cb))) break;
+        if (!read_name_ptr(v, cb, sizeof(cb))) break;
         start -= 8; back++;
     }
 
@@ -119,13 +132,13 @@ static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int*
     for (int i = 0; i < 20000; i++) {
         uintptr_t v = 0;
         if (!safe_read((void*)end, &v, 8)) break;
-        if (!is_ascii_str(v, cb, sizeof(cb))) break;
+        if (!read_name_ptr(v, cb, sizeof(cb))) break;
         end += 8; fwd++;
     }
 
     int total = back + 1 + fwd;
+    if (total < 8) return 0;
     L("try_ref %p: back=%d fwd=%d total=%d", (void*)refVa, back, fwd, total);
-    if (total < 32) return 0;
     *outStart = start;
     *outEnd = end;
     *outIdx = back;
@@ -143,6 +156,7 @@ static void FreeIcalls() {
 
 static int resolve_icalls() {
     FreeIcalls();
+    g_nocc = 0;
 
     char target[64]; int tl = 0;
     {
@@ -172,11 +186,7 @@ static int resolve_icalls() {
                 if (ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) && got >= tlen) {
                     for (SIZE_T i = 0; i + tlen <= got; i++) {
                         if (buf[i] == 'U' && memcmp(buf + i, target, tlen) == 0) {
-                            if (nocc < 64) {
-                                occ[nocc] = base + off + i;
-                                L("resolve: occ[%d]=%p", nocc, (void*)occ[nocc]);
-                                nocc++;
-                            }
+                            if (nocc < 64) occ[nocc++] = base + off + i;
                         }
                     }
                 }
@@ -184,8 +194,33 @@ static int resolve_icalls() {
         }
         addr = base + size;
     }
+
     L("resolve: nocc=%d", nocc);
     if (!nocc) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+
+    for (int i = 0; i < nocc && i < 64; i++) {
+        g_occ[i] = occ[i];
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((void*)occ[i], &mbi, sizeof(mbi))) {
+            L("resolve: occ[%d]=%p base=%p size=%llX type=%lu prot=%08lX",
+              i, (void*)occ[i], mbi.BaseAddress,
+              (unsigned long long)mbi.RegionSize, mbi.Type, mbi.Protect);
+        }
+    }
+    g_nocc = nocc;
+
+    // Heap copies (MEM_PRIVATE) first, then the rest
+    uintptr_t order[64]; int nOrder = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < nocc; i++) {
+            MEMORY_BASIC_INFORMATION mbi;
+            DWORD type = 0;
+            if (VirtualQuery((void*)occ[i], &mbi, sizeof(mbi))) type = mbi.Type;
+            if ((pass == 0 && type == MEM_PRIVATE) || (pass == 1 && type != MEM_PRIVATE)) {
+                if (nOrder < 64) order[nOrder++] = occ[i];
+            }
+        }
+    }
 
     uintptr_t farr = 0, start = 0, end = 0;
     int idx = 0;
@@ -205,8 +240,8 @@ static int resolve_icalls() {
                 for (SIZE_T i = 0; i < nq && !farr; i++) {
                     uintptr_t v = q[i];
                     int hit = 0;
-                    for (int k = 0; k < nocc; k++) {
-                        if (v == occ[k]) { hit = 1; break; }
+                    for (int k = 0; k < nOrder; k++) {
+                        if (v == order[k]) { hit = 1; break; }
                     }
                     if (!hit) continue;
 
@@ -215,40 +250,43 @@ static int resolve_icalls() {
                     if (cnt <= 0) continue;
 
                     int count = (int)((end - start) / 8);
-                    L("resolve: count=%d idx=%d start=%p end=%p", count, idx, (void*)start, (void*)end);
+                    L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
+                      (void*)refVa, count, idx, (void*)start, (void*)end);
 
+                    // Classic offset
+                    if (start > 0x6CC0) {
+                        uintptr_t classic = start - 0x6CC0;
+                        uintptr_t sv = 0;
+                        if (safe_read((void*)(classic + (uintptr_t)idx * 8), &sv, 8) && looks_like_stub(sv)) {
+                            farr = classic;
+                            L("resolve: FOUND classic farr=%p", (void*)farr);
+                            break;
+                        }
+                    }
+
+                    // Dynamic backward search
                     uintptr_t low = start - (uintptr_t)count * 8 - 0x20000;
                     if (low < 0x10000) low = 0x10000;
 
                     for (uintptr_t cand = start - 8; cand >= low; cand -= 8) {
                         if (cand < 16) break;
                         uintptr_t sv = 0;
-                        if (!safe_read((void*)(cand + idx * 8), &sv, 8)) continue;
+                        if (!safe_read((void*)(cand + (uintptr_t)idx * 8), &sv, 8)) continue;
                         if (!looks_like_stub(sv)) continue;
 
                         int good = 0, checked = 0;
                         for (int k = 0; k < 16 && k < count; k++) {
                             uintptr_t s2 = 0;
-                            if (safe_read((void*)(cand + k * 8), &s2, 8) && looks_like_stub(s2))
+                            if (safe_read((void*)(cand + (uintptr_t)k * 8), &s2, 8) && looks_like_stub(s2))
                                 good++;
                             checked++;
                         }
                         if (checked > 0 && good >= (checked / 2)) {
                             farr = cand;
-                            L("resolve: FOUND farr=%p offset=0x%llX",
+                            L("resolve: FOUND dynamic farr=%p offset=0x%llX",
                               (void*)farr, (unsigned long long)(start - farr));
                             break;
                         }
-                    }
-
-                    if (!farr) {
-                        uintptr_t guess = start - (uintptr_t)count * 8;
-                        uintptr_t sv = 0;
-                        unsigned char sb[24] = {0};
-                        safe_read((void*)(guess + idx * 8), &sv, 8);
-                        safe_read((void*)sv, sb, 23);
-                        L("resolve: NOT FOUND guess=%p sv=%p bytes=%02X %02X %02X %02X",
-                          (void*)guess, (void*)sv, sb[0], sb[1], sb[2], sb[3]);
                     }
                 }
             }
@@ -271,7 +309,7 @@ static int resolve_icalls() {
         uintptr_t nv = 0, svv = 0;
         if (!safe_read((void*)(start + i * 8), &nv, 8)) break;
         if (!safe_read((void*)(farr + i * 8), &svv, 8)) break;
-        if (!is_cstr_ptr(nv, cb, sizeof(cb))) continue;
+        if (!read_name_ptr(nv, cb, sizeof(cb))) continue;
         g_ent[g_nent].name = _strdup(cb);
         g_ent[g_nent].stub = svv;
         g_nent++;
