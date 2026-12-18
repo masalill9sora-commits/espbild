@@ -1,7 +1,7 @@
 // ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: il2cpp_resolve_icall export support, stub scan RWX/RW/RX,
-// full pointer scan with header targets + debug dumps, no SEH dependency.
+// Patched: ASCII+UTF16 scan, object-header targets, count>100 filter,
+// dynamic farr search with is_executable(), ReadProcessMemory only.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -58,7 +58,7 @@ static void read_wstr(void* strObj, char* out, int cap) {
 struct IcallEnt { char* name; uintptr_t stub; };
 static IcallEnt* g_ent = 0;
 static int g_nent = 0;
-static uintptr_t g_occ[64];
+static uintptr_t g_occ[128];
 static int g_nocc = 0;
 
 static uintptr_t g_stubs[20000];
@@ -73,6 +73,16 @@ static int is_readable(DWORD prot) {
     DWORD p = prot & 0xFF;
     return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
            p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+}
+
+static int is_executable(uintptr_t addr) {
+    if (addr < 0x10000) return 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    DWORD p = mbi.Protect & 0xFF;
+    return p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ ||
+           p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
 }
 
 static int is_ascii_str(uintptr_t va, char* buf, int cap) {
@@ -353,7 +363,7 @@ static int build_from_arrays(uintptr_t nameArr, uintptr_t farr, int count) {
         if (!safe_read((void*)(nameArr + i * 8), &nv, 8)) break;
         if (!safe_read((void*)(farr + i * 8), &svv, 8)) break;
         if (!read_name_ptr(nv, cb, sizeof(cb))) continue;
-        if (!looks_like_stub(svv)) continue;
+        if (!is_executable(svv) && !looks_like_stub(svv)) continue;
         g_ent[g_nent].name = _strdup(cb);
         g_ent[g_nent].stub = svv;
         g_nent++;
@@ -368,7 +378,6 @@ static int resolve_icalls() {
     g_nstubs = 0;
     g_use_export = 0;
 
-    // 0) Check il2cpp_resolve_icall export
     HMODULE hUnity = GetModuleHandleW(L"GameAssembly.dll");
     if (!hUnity) hUnity = GetModuleHandleW(L"UnityPlayer.dll");
     if (hUnity) {
@@ -393,7 +402,6 @@ static int resolve_icalls() {
     char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!buf) { L("resolve: VirtualAlloc failed"); return 0; }
 
-    // 1) Collect stubs from RWX/RW/RX
     L("resolve: scanning RWX/RW/RX for stubs...");
     ULONGLONG t0 = GetTickCount64();
     uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
@@ -423,7 +431,6 @@ static int resolve_icalls() {
         }
     }
 
-    // 2) String scan + full pointer scan
     L("resolve: fallback to string scan...");
     char target[64]; int tl = 0;
     {
@@ -435,10 +442,15 @@ static int resolve_icalls() {
     }
     size_t tlen = (size_t)tl;
 
+    wchar_t wtarget[64]; int wl = 0;
+    for (int i = 0; i < tl; i++) wtarget[wl++] = (wchar_t)target[i];
+    wtarget[wl] = 0;
+    size_t wlen = (size_t)wl * 2;
+
     ULONGLONG scanStart = GetTickCount64();
-    uintptr_t occ[64]; int nocc = 0;
+    uintptr_t occ[128]; int nocc = 0;
     addr = (uintptr_t)si.lpMinimumApplicationAddress;
-    while (addr < maxa && nocc < 64) {
+    while (addr < maxa && nocc < 128) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
         uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
@@ -449,7 +461,12 @@ static int resolve_icalls() {
                 if (ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) && got >= tlen) {
                     for (SIZE_T i = 0; i + tlen <= got; i++) {
                         if (buf[i] == 'U' && memcmp(buf + i, target, tlen) == 0) {
-                            if (nocc < 64) occ[nocc++] = base + off + i;
+                            if (nocc < 128) occ[nocc++] = base + off + i;
+                        }
+                    }
+                    for (SIZE_T i = 0; i + wlen <= got; i += 2) {
+                        if (memcmp(buf + i, wtarget, wlen) == 0) {
+                            if (nocc < 128) occ[nocc++] = base + off + i;
                         }
                     }
                 }
@@ -460,7 +477,7 @@ static int resolve_icalls() {
     }
     L("resolve: nocc=%d (string scan %llums)", nocc, GetTickCount64() - scanStart);
 
-    for (int i = 0; i < nocc && i < 64; i++) {
+    for (int i = 0; i < nocc && i < 128; i++) {
         g_occ[i] = occ[i];
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery((void*)occ[i], &mbi, sizeof(mbi))) {
@@ -472,17 +489,12 @@ static int resolve_icalls() {
     g_nocc = nocc;
     if (!nocc) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
 
-    // Build target list: occ[k] and headers
-    uintptr_t targets[64 * 5]; int ntargets = 0;
+    uintptr_t targets[128 * 2]; int ntargets = 0;
     for (int i = 0; i < nocc; i++) {
         targets[ntargets++] = occ[i];
-        targets[ntargets++] = occ[i] - 0x10;
-        targets[ntargets++] = occ[i] - 0x14;
-        targets[ntargets++] = occ[i] - 0x18;
-        targets[ntargets++] = occ[i] - 0x20;
+        if (occ[i] > 0x14) targets[ntargets++] = occ[i] - 0x14;
     }
 
-    // Full scan for pointers to targets
     L("resolve: full pointer scan...");
     uintptr_t farr = 0, start = 0, end = 0; int idx = 0;
     int hits = 0;
@@ -522,15 +534,40 @@ static int resolve_icalls() {
                     int cnt = try_ref(refVa, &start, &end, &idx);
                     if (cnt > 0) {
                         int count = (int)((end - start) / 8);
-                        L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
-                          (void*)refVa, count, idx, (void*)start, (void*)end);
-                        if (start > 0x6CC0) {
-                            uintptr_t classic = start - 0x6CC0;
-                            uintptr_t sv = 0;
-                            if (safe_read((void*)(classic + (uintptr_t)idx * 8), &sv, 8) && looks_like_stub(sv)) {
-                                farr = classic;
-                                L("resolve: FOUND classic farr=%p", (void*)farr);
-                                break;
+                        if (count > 20) L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
+                                          (void*)refVa, count, idx, (void*)start, (void*)end);
+                        if (count > 100) {
+                            if (start > 0x6CC0) {
+                                uintptr_t classic = start - 0x6CC0;
+                                uintptr_t sv = 0;
+                                if (safe_read((void*)(classic + (uintptr_t)idx * 8), &sv, 8) &&
+                                    (looks_like_stub(sv) || is_executable(sv))) {
+                                    farr = classic;
+                                    L("resolve: FOUND classic farr=%p", (void*)farr);
+                                    break;
+                                }
+                            }
+                            uintptr_t low = (start > (uintptr_t)count * 8 + 0x40000)
+                                                ? (start - (uintptr_t)count * 8 - 0x40000)
+                                                : 0x10000;
+                            for (uintptr_t cand = start - 8; cand >= low; cand -= 8) {
+                                if (cand < 16) break;
+                                uintptr_t sv = 0;
+                                if (!safe_read((void*)(cand + (uintptr_t)idx * 8), &sv, 8)) continue;
+                                if (!looks_like_stub(sv) && !is_executable(sv)) continue;
+                                int good = 0, checked = 0;
+                                for (int k = 0; k < 32 && k < count; k++) {
+                                    uintptr_t s2 = 0;
+                                    if (safe_read((void*)(cand + (uintptr_t)k * 8), &s2, 8) &&
+                                        (looks_like_stub(s2) || is_executable(s2))) good++;
+                                    checked++;
+                                }
+                                if (checked > 0 && good >= (checked * 2) / 3) {
+                                    farr = cand;
+                                    L("resolve: FOUND dynamic farr=%p offset=0x%llX",
+                                      (void*)farr, (unsigned long long)(start - farr));
+                                    break;
+                                }
                             }
                         }
                     }
