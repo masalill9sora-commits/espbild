@@ -1,7 +1,7 @@
 // ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: no SEH dependency (ReadProcessMemory everywhere), page-safe string read,
-// priority region scan for icall table, background scans, single-instance mutex.
+// Patched: stub-based icall resolver + string fallback, ReadProcessMemory only,
+// page-safe string reads, background scans, single-instance mutex.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -61,6 +61,9 @@ static int g_nent = 0;
 static uintptr_t g_occ[64];
 static int g_nocc = 0;
 
+static uintptr_t g_stubs[20000];
+static int g_nstubs = 0;
+
 static int is_readable(DWORD prot) {
     if (prot & PAGE_GUARD) return 0;
     DWORD p = prot & 0xFF;
@@ -68,7 +71,6 @@ static int is_readable(DWORD prot) {
            p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
 }
 
-// Page-safe ASCII string read via ReadProcessMemory
 static int is_ascii_str(uintptr_t va, char* buf, int cap) {
     if (va < 0x10000 || !buf || cap < 4) return 0;
     buf[0] = 0;
@@ -149,11 +151,212 @@ static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int*
 
     int total = back + 1 + fwd;
     if (total < 8) return 0;
-    L("try_ref %p: back=%d fwd=%d total=%d", (void*)refVa, back, fwd, total);
     *outStart = start;
     *outEnd = end;
     *outIdx = back;
     return total;
+}
+
+static int cmp_u64(const void* a, const void* b) {
+    uintptr_t x = *(const uintptr_t*)a, y = *(const uintptr_t*)b;
+    return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+
+static int is_stub_addr(uintptr_t v) {
+    int lo = 0, hi = g_nstubs - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        uintptr_t midv = g_stubs[mid];
+        if (midv == v) return 1;
+        if (midv < v) lo = mid + 1; else hi = mid - 1;
+    }
+    return 0;
+}
+
+static void scan_buffer_for_stubs(unsigned char* buf, SIZE_T size, uintptr_t base) {
+    if (size < 23) return;
+    for (SIZE_T i = 0; i + 23 <= size; i++) {
+        if (buf[i] != 0x49 && buf[i] != 0x48) continue;
+        if (buf[i] == 0x49 && buf[i + 1] == 0xBA) {
+            if (buf[i + 10] != 0x49 || buf[i + 11] != 0xBB) continue;
+            if (buf[i + 20] != 0x41 || buf[i + 21] != 0xFF || buf[i + 22] != 0xE3) continue;
+        } else if (buf[i] == 0x48 && buf[i + 1] == 0xB8) {
+            if (buf[i + 10] != 0xFF || buf[i + 11] != 0xE0) continue;
+        } else continue;
+
+        uintptr_t va = base + i;
+        if (looks_like_stub(va)) {
+            if (g_nstubs < 20000) g_stubs[g_nstubs++] = va;
+        }
+    }
+}
+
+static int scan_region_for_stubs(uintptr_t base, uintptr_t size, char* buf) {
+    int before = g_nstubs;
+    for (uintptr_t off = 0; off < size; off += CHUNK) {
+        SIZE_T want = (size - off > CHUNK) ? CHUNK : (SIZE_T)(size - off);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) || got < 23) continue;
+        scan_buffer_for_stubs((unsigned char*)buf, got, base + off);
+    }
+    return g_nstubs - before;
+}
+
+static int try_ref_stub(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int* outIdx) {
+    uintptr_t start = refVa;
+    int back = 0;
+    for (int i = 0; i < 20000; i++) {
+        uintptr_t v = 0;
+        if (!safe_read((void*)(start - 8), &v, 8)) break;
+        if (!is_stub_addr(v)) break;
+        start -= 8; back++;
+    }
+
+    uintptr_t end = refVa + 8;
+    int fwd = 0;
+    for (int i = 0; i < 20000; i++) {
+        uintptr_t v = 0;
+        if (!safe_read((void*)end, &v, 8)) break;
+        if (!is_stub_addr(v)) break;
+        end += 8; fwd++;
+    }
+
+    int total = back + 1 + fwd;
+    if (total < 8) return 0;
+    *outStart = start;
+    *outEnd = end;
+    *outIdx = back;
+    return total;
+}
+
+static int try_find_farr_from_stubs(uintptr_t base, uintptr_t size, char* buf,
+                                    uintptr_t* outFarr, int* outCount) {
+    for (uintptr_t off = 0; off < size; off += CHUNK) {
+        SIZE_T want = (size - off > CHUNK) ? CHUNK : (SIZE_T)(size - off);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) || got < 8) continue;
+        SIZE_T nq = got / 8;
+        uintptr_t* q = (uintptr_t*)buf;
+        for (SIZE_T i = 0; i < nq; i++) {
+            if (!is_stub_addr(q[i])) continue;
+            uintptr_t refVa = base + off + i * 8;
+            uintptr_t start = 0, end = 0; int idx = 0;
+            int total = try_ref_stub(refVa, &start, &end, &idx);
+            if (total >= 8) {
+                *outFarr = start;
+                *outCount = total;
+                L("stub-resolve: FOUND farr=%p count=%d (hit at %p idx=%d)",
+                  (void*)start, total, (void*)refVa, idx);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int check_name_array(uintptr_t nameArr, int count) {
+    if (nameArr < 0x10000) return 0;
+    int good = 0, checked = 0;
+    for (int i = 0; i < 16 && i < count; i++) {
+        uintptr_t nv = 0;
+        if (!safe_read((void*)(nameArr + i * 8), &nv, 8)) break;
+        char cb[256];
+        if (read_name_ptr(nv, cb, sizeof(cb))) good++;
+        checked++;
+    }
+    return (checked > 0 && good >= (checked * 2) / 3);
+}
+
+static int find_name_array_near_farr(uintptr_t farr, int count, uintptr_t* outNameArr) {
+    uintptr_t candidates[4] = {
+        farr + (uintptr_t)count * 8 + 8,
+        farr + 0x6CC0,
+        farr + (uintptr_t)count * 8,
+        farr + 0x6CB8
+    };
+    for (int i = 0; i < 4; i++) {
+        if (check_name_array(candidates[i], count)) {
+            *outNameArr = candidates[i];
+            L("stub-resolve: nameArr=%p (candidate %d)", (void*)candidates[i], i);
+            return 1;
+        }
+    }
+
+    uintptr_t low = (farr > 0x40000) ? (farr - 0x40000) : 0x10000;
+    uintptr_t high = farr + 0x40000;
+    L("stub-resolve: scanning around farr for name array...");
+    for (uintptr_t addr = low; addr < high; addr += 8) {
+        uintptr_t v = 0;
+        if (!safe_read((void*)addr, &v, 8)) continue;
+        char cb[256];
+        if (!read_name_ptr(v, cb, sizeof(cb))) continue;
+        uintptr_t start = 0, end = 0; int idx = 0;
+        int total = try_ref(addr, &start, &end, &idx);
+        if (total >= count - 10 && total <= count + 100) {
+            if (check_name_array(start, total)) {
+                *outNameArr = start;
+                L("stub-resolve: nameArr=%p (scan, total=%d)", (void*)start, total);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int resolve_via_stubs(uintptr_t* outFarr, uintptr_t* outNameArr, int* outCount) {
+    if (!g_nstubs) return 0;
+    qsort(g_stubs, g_nstubs, sizeof(uintptr_t), cmp_u64);
+    L("stub-resolve: %d stubs collected", g_nstubs);
+
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
+    char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) return 0;
+
+    uintptr_t farr = 0; int count = 0;
+
+    // Pass 1: RWX
+    uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
+    while (addr < maxa && !farr) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
+        uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
+        DWORD p = mbi.Protect & 0xFF;
+        if (mbi.State == MEM_COMMIT && p == PAGE_EXECUTE_READWRITE && size <= 0x40000000) {
+            if (try_find_farr_from_stubs(base, size, buf, &farr, &count)) break;
+        }
+        addr = base + size;
+    }
+
+    // Pass 2: RW
+    if (!farr) {
+        addr = (uintptr_t)si.lpMinimumApplicationAddress;
+        while (addr < maxa && !farr) {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
+            uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
+            DWORD p = mbi.Protect & 0xFF;
+            if (mbi.State == MEM_COMMIT && p == PAGE_READWRITE && size <= 0x40000000) {
+                if (try_find_farr_from_stubs(base, size, buf, &farr, &count)) break;
+            }
+            addr = base + size;
+        }
+    }
+
+    if (!farr) { L("stub-resolve: farr not found"); VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+
+    uintptr_t nameArr = 0;
+    if (!find_name_array_near_farr(farr, count, &nameArr)) {
+        L("stub-resolve: nameArr not found");
+        VirtualFree(buf, 0, MEM_RELEASE);
+        return 0;
+    }
+
+    *outFarr = farr;
+    *outNameArr = nameArr;
+    *outCount = count;
+    VirtualFree(buf, 0, MEM_RELEASE);
+    return 1;
 }
 
 static void FreeIcalls() {
@@ -165,80 +368,66 @@ static void FreeIcalls() {
     g_nent = 0;
 }
 
-static int scan_region_for_occ(uintptr_t base, uintptr_t size, char* buf,
-                               uintptr_t* occ, int nocc,
-                               uintptr_t* outFarr, uintptr_t* outStart,
-                               uintptr_t* outEnd, int* outIdx) {
-    for (uintptr_t off = 0; off < size; off += CHUNK) {
-        SIZE_T want = (size - off > CHUNK) ? CHUNK : (SIZE_T)(size - off);
-        SIZE_T got = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) || got < 8) continue;
-        SIZE_T nq = got / 8;
-        uintptr_t* q = (uintptr_t*)buf;
-        for (SIZE_T i = 0; i < nq; i++) {
-            uintptr_t v = q[i];
-            int hit = 0;
-            for (int k = 0; k < nocc; k++) {
-                if (v == occ[k]) { hit = 1; break; }
-            }
-            if (!hit) continue;
-
-            uintptr_t refVa = base + off + i * 8;
-            int cnt = try_ref(refVa, outStart, outEnd, outIdx);
-            if (cnt <= 0) continue;
-
-            int count = (int)((*outEnd - *outStart) / 8);
-            L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
-              (void*)refVa, count, *outIdx, (void*)*outStart, (void*)*outEnd);
-
-            if (*outStart > 0x6CC0) {
-                uintptr_t classic = *outStart - 0x6CC0;
-                uintptr_t sv = 0;
-                if (safe_read((void*)(classic + (uintptr_t)(*outIdx) * 8), &sv, 8) && looks_like_stub(sv)) {
-                    *outFarr = classic;
-                    L("resolve: FOUND classic farr=%p", (void*)*outFarr);
-                    return 1;
-                }
-            }
-
-            uintptr_t low = (*outStart > (uintptr_t)count * 8 + 0x40000)
-                                ? (*outStart - (uintptr_t)count * 8 - 0x40000)
-                                : 0x10000;
-            for (uintptr_t cand = *outStart - 8; cand >= low; cand -= 8) {
-                if (cand < 16) break;
-                uintptr_t sv = 0;
-                if (!safe_read((void*)(cand + (uintptr_t)(*outIdx) * 8), &sv, 8)) continue;
-                if (!looks_like_stub(sv)) continue;
-                int good = 0, checked = 0;
-                for (int k = 0; k < 32 && k < count; k++) {
-                    uintptr_t s2 = 0;
-                    if (safe_read((void*)(cand + (uintptr_t)k * 8), &s2, 8) && looks_like_stub(s2))
-                        good++;
-                    checked++;
-                }
-                if (checked > 0 && good >= (checked * 2) / 3) {
-                    *outFarr = cand;
-                    L("resolve: FOUND dynamic farr=%p offset=0x%llX",
-                      (void*)*outFarr, (unsigned long long)(*outStart - *outFarr));
-                    return 1;
-                }
-            }
-
-            uintptr_t guess = *outStart - (uintptr_t)count * 8;
-            uintptr_t sv = 0; unsigned char sb[24] = {0};
-            safe_read((void*)(guess + (uintptr_t)(*outIdx) * 8), &sv, 8);
-            safe_read((void*)sv, sb, 23);
-            L("resolve: NOT FOUND guess=%p sv=%p bytes=%02X %02X %02X %02X",
-              (void*)guess, (void*)sv, sb[0], sb[1], sb[2], sb[3]);
-        }
+static int build_from_arrays(uintptr_t nameArr, uintptr_t farr, int count) {
+    g_ent = (IcallEnt*)calloc(count, sizeof(IcallEnt));
+    if (!g_ent) return 0;
+    g_nent = 0;
+    char cb[256];
+    for (int i = 0; i < count; i++) {
+        uintptr_t nv = 0, svv = 0;
+        if (!safe_read((void*)(nameArr + i * 8), &nv, 8)) break;
+        if (!safe_read((void*)(farr + i * 8), &svv, 8)) break;
+        if (!read_name_ptr(nv, cb, sizeof(cb))) continue;
+        if (!looks_like_stub(svv)) continue;
+        g_ent[g_nent].name = _strdup(cb);
+        g_ent[g_nent].stub = svv;
+        g_nent++;
     }
-    return 0;
+    L("build_from_arrays: nent=%d count=%d", g_nent, count);
+    return g_nent > 0;
 }
 
 static int resolve_icalls() {
     FreeIcalls();
     g_nocc = 0;
+    g_nstubs = 0;
 
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
+    char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) { L("resolve: VirtualAlloc failed"); return 0; }
+
+    // 1) Collect stubs from RWX + RW regions first
+    L("resolve: scanning RWX/RW for stubs...");
+    ULONGLONG t0 = GetTickCount64();
+    uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
+    while (addr < maxa && g_nstubs < 15000 && GetTickCount64() - t0 < 6000) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
+        uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
+        DWORD p = mbi.Protect & 0xFF;
+        if (mbi.State == MEM_COMMIT && (p == PAGE_EXECUTE_READWRITE || p == PAGE_READWRITE) &&
+            size <= 0x40000000) {
+            int added = scan_region_for_stubs(base, size, buf);
+            if (added > 0) L("resolve: stubs region %p +%d (total=%d)", (void*)base, added, g_nstubs);
+        }
+        addr = base + size;
+    }
+    L("resolve: stubs done total=%d in %llums", g_nstubs, GetTickCount64() - t0);
+
+    if (g_nstubs >= 8) {
+        uintptr_t farr = 0, nameArr = 0; int count = 0;
+        if (resolve_via_stubs(&farr, &nameArr, &count)) {
+            if (build_from_arrays(nameArr, farr, count)) {
+                VirtualFree(buf, 0, MEM_RELEASE);
+                L("resolve: SUCCESS via stubs nent=%d count=%d", g_nent, count);
+                return 1;
+            }
+        }
+    }
+
+    // 2) Fallback: string scan + pointer-to-string scan
+    L("resolve: fallback to string scan...");
     char target[64]; int tl = 0;
     {
         const char* p1 = "UnityEngine.";
@@ -250,14 +439,8 @@ static int resolve_icalls() {
     size_t tlen = (size_t)tl;
 
     ULONGLONG scanStart = GetTickCount64();
-
     uintptr_t occ[64]; int nocc = 0;
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
-    char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!buf) { L("resolve: VirtualAlloc failed"); return 0; }
-
-    uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
+    addr = (uintptr_t)si.lpMinimumApplicationAddress;
     while (addr < maxa && nocc < 64) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
@@ -278,9 +461,7 @@ static int resolve_icalls() {
         addr = base + size;
         if (GetTickCount64() - scanStart > 15000) { L("resolve: string scan time limit"); break; }
     }
-
     L("resolve: nocc=%d (string scan %llums)", nocc, GetTickCount64() - scanStart);
-    if (!nocc) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
 
     for (int i = 0; i < nocc && i < 64; i++) {
         g_occ[i] = occ[i];
@@ -292,43 +473,48 @@ static int resolve_icalls() {
         }
     }
     g_nocc = nocc;
+    if (!nocc) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
 
-    uintptr_t farr = 0, start = 0, end = 0;
-    int idx = 0;
-
-    // Priority: scan the regions that contain the found strings first
     uintptr_t rbase[64]; uintptr_t rsize[64]; int nreg = 0;
     for (int i = 0; i < nocc; i++) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void*)occ[i], &mbi, sizeof(mbi))) continue;
-        uintptr_t b = (uintptr_t)mbi.BaseAddress;
-        uintptr_t s = mbi.RegionSize;
+        uintptr_t b = (uintptr_t)mbi.BaseAddress, s = mbi.RegionSize;
         if (s > 0x4000000) continue;
         int dup = 0;
         for (int j = 0; j < nreg; j++) if (rbase[j] == b) { dup = 1; break; }
         if (!dup && nreg < 64) { rbase[nreg] = b; rsize[nreg] = s; nreg++; }
     }
 
-    L("resolve: priority regions=%d", nreg);
-    for (int i = 0; i < nreg && !farr; i++) {
-        L("resolve: scan region %p size=0x%llX", (void*)rbase[i], (unsigned long long)rsize[i]);
-        scan_region_for_occ(rbase[i], rsize[i], buf, occ, nocc, &farr, &start, &end, &idx);
-    }
-
-    // Fallback: full scan with generous limit
-    if (!farr) {
-        L("resolve: priority failed, full scan...");
-        ULONGLONG t2 = GetTickCount64();
-        addr = (uintptr_t)si.lpMinimumApplicationAddress;
-        while (addr < maxa && !farr) {
-            if (GetTickCount64() - t2 > 15000) { L("resolve: full scan time limit"); break; }
-            MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
-            uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
-            if (mbi.State == MEM_COMMIT && is_readable(mbi.Protect) && size <= 0x40000000) {
-                scan_region_for_occ(base, size, buf, occ, nocc, &farr, &start, &end, &idx);
+    uintptr_t farr = 0, start = 0, end = 0; int idx = 0;
+    for (int r = 0; r < nreg && !farr; r++) {
+        for (uintptr_t off = 0; off < rsize[r] && !farr; off += CHUNK) {
+            SIZE_T want = (rsize[r] - off > CHUNK) ? CHUNK : (SIZE_T)(rsize[r] - off);
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), (void*)(rbase[r] + off), buf, want, &got)) continue;
+            SIZE_T nq = got / 8;
+            uintptr_t* q = (uintptr_t*)buf;
+            for (SIZE_T i = 0; i < nq && !farr; i++) {
+                uintptr_t v = q[i];
+                int hit = 0;
+                for (int k = 0; k < nocc; k++) if (v == occ[k]) { hit = 1; break; }
+                if (!hit) continue;
+                uintptr_t refVa = rbase[r] + off + i * 8;
+                int cnt = try_ref(refVa, &start, &end, &idx);
+                if (cnt <= 0) continue;
+                int count = (int)((end - start) / 8);
+                L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
+                  (void*)refVa, count, idx, (void*)start, (void*)end);
+                if (start > 0x6CC0) {
+                    uintptr_t classic = start - 0x6CC0;
+                    uintptr_t sv = 0;
+                    if (safe_read((void*)(classic + (uintptr_t)idx * 8), &sv, 8) && looks_like_stub(sv)) {
+                        farr = classic;
+                        L("resolve: FOUND classic farr=%p", (void*)farr);
+                        break;
+                    }
+                }
             }
-            addr = base + size;
         }
     }
 
@@ -339,22 +525,15 @@ static int resolve_icalls() {
     }
 
     int count = (int)((end - start) / 8);
-    g_ent = (IcallEnt*)calloc(count, sizeof(IcallEnt));
-    if (!g_ent) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
-    g_nent = 0;
-    char cb[256];
-    for (int i = 0; i < count; i++) {
-        uintptr_t nv = 0, svv = 0;
-        if (!safe_read((void*)(start + i * 8), &nv, 8)) break;
-        if (!safe_read((void*)(farr + i * 8), &svv, 8)) break;
-        if (!read_name_ptr(nv, cb, sizeof(cb))) continue;
-        g_ent[g_nent].name = _strdup(cb);
-        g_ent[g_nent].stub = svv;
-        g_nent++;
+    if (build_from_arrays(start, farr, count)) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+        L("resolve: SUCCESS via strings nent=%d count=%d", g_nent, count);
+        return 1;
     }
+
     VirtualFree(buf, 0, MEM_RELEASE);
-    L("resolve: done nent=%d count=%d", g_nent, count);
-    return g_nent > 0;
+    L("resolve: FAILED all methods");
+    return 0;
 }
 
 static uintptr_t S(const char* name) {
