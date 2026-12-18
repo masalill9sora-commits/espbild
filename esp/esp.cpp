@@ -1,7 +1,7 @@
 // ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: background scans, batched root processing, dynamic icall resolver,
-// single-instance mutex, parent==0 root check, throttled updates.
+// Patched: dynamic icall resolver with diagnostics, background scans,
+// batched root processing, single-instance mutex, SEH guards.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,6 +20,8 @@
 
 static FILE* g_log;
 static CRITICAL_SECTION g_cs;
+static HANDLE g_singleMutex = NULL;
+
 static void L(const char* fmt, ...) {
     if (!g_log) return;
     EnterCriticalSection(&g_cs);
@@ -31,6 +33,7 @@ static void L(const char* fmt, ...) {
 static int safe_read(const void* p, void* out, size_t n) {
     __try { memcpy(out, p, n); return 1; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
+
 static void read_wstr(void* strObj, char* out, int cap) {
     out[0] = 0;
     if (!strObj) return;
@@ -59,24 +62,37 @@ static int is_readable(DWORD prot) {
     return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
            p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
 }
-static int is_cstr_ptr(uintptr_t va, char* buf, int cap) {
+
+static int is_ascii_str(uintptr_t va, char* buf, int cap) {
     if (va < 0x10000) return 0;
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (void*)va, buf, cap - 1, &got) || got < 4) return 0;
-    buf[cap - 1] = 0;
-    int len = 0;
-    for (int i = 0; i < cap - 1 && buf[i]; i++) {
-        unsigned char c = (unsigned char)buf[i];
-        if (c < 32 || c > 126) return 0;
-        len++;
+    buf[0] = 0;
+    __try {
+        const char* p = (const char*)va;
+        int i = 0;
+        while (i < cap - 1) {
+            char c = p[i];
+            if (c == 0) break;
+            if ((unsigned char)c < 32 || (unsigned char)c > 126) return 0;
+            buf[i] = c;
+            i++;
+        }
+        buf[i] = 0;
+        if (i < 3) return 0;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
     }
-    if (len < 4 || len >= cap - 1) return 0;
+}
+
+static int is_cstr_ptr(uintptr_t va, char* buf, int cap) {
+    if (!is_ascii_str(va, buf, cap)) return 0;
     return (strstr(buf, "::") != 0);
 }
+
 static int looks_like_stub(uintptr_t va) {
-    unsigned char b[24]; SIZE_T got = 0;
+    unsigned char b[24];
     if (va < 0x10000) return 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (void*)va, b, 24, &got) || got < 23) return 0;
+    if (!safe_read((void*)va, b, 23)) return 0;
     if (b[0] == 0x49 && b[1] == 0xBA && b[10] == 0x49 && b[11] == 0xBB &&
         b[20] == 0x41 && b[21] == 0xFF && b[22] == 0xE3)
         return 1;
@@ -86,26 +102,30 @@ static int looks_like_stub(uintptr_t va) {
 }
 
 #define CHUNK 0x400000
+
 static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int* outIdx) {
     char cb[256];
     uintptr_t start = refVa;
     int back = 0;
     for (int i = 0; i < 20000; i++) {
         uintptr_t v = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(start - 8), &v, 8, 0)) break;
-        if (!is_cstr_ptr(v, cb, sizeof(cb))) break;
+        if (!safe_read((void*)(start - 8), &v, 8)) break;
+        if (!is_ascii_str(v, cb, sizeof(cb))) break;
         start -= 8; back++;
     }
+
     uintptr_t end = refVa + 8;
     int fwd = 0;
     for (int i = 0; i < 20000; i++) {
         uintptr_t v = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), (void*)end, &v, 8, 0)) break;
-        if (!is_cstr_ptr(v, cb, sizeof(cb))) break;
+        if (!safe_read((void*)end, &v, 8)) break;
+        if (!is_ascii_str(v, cb, sizeof(cb))) break;
         end += 8; fwd++;
     }
+
     int total = back + 1 + fwd;
-    if (total < 64) return 0;
+    L("try_ref %p: back=%d fwd=%d total=%d", (void*)refVa, back, fwd, total);
+    if (total < 32) return 0;
     *outStart = start;
     *outEnd = end;
     *outIdx = back;
@@ -152,7 +172,11 @@ static int resolve_icalls() {
                 if (ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) && got >= tlen) {
                     for (SIZE_T i = 0; i + tlen <= got; i++) {
                         if (buf[i] == 'U' && memcmp(buf + i, target, tlen) == 0) {
-                            if (nocc < 64) occ[nocc++] = base + off + i;
+                            if (nocc < 64) {
+                                occ[nocc] = base + off + i;
+                                L("resolve: occ[%d]=%p", nocc, (void*)occ[nocc]);
+                                nocc++;
+                            }
                         }
                     }
                 }
@@ -186,48 +210,43 @@ static int resolve_icalls() {
                     }
                     if (!hit) continue;
 
-                    int cnt = try_ref(base + off + i * 8, &start, &end, &idx);
+                    uintptr_t refVa = base + off + i * 8;
+                    int cnt = try_ref(refVa, &start, &end, &idx);
                     if (cnt <= 0) continue;
 
                     int count = (int)((end - start) / 8);
-                    L("resolve: try_ref cnt=%d count=%d idx=%d", cnt, count, idx);
+                    L("resolve: count=%d idx=%d start=%p end=%p", count, idx, (void*)start, (void*)end);
 
-                    uintptr_t low = start - (uintptr_t)count * 8 - 0x8000;
+                    uintptr_t low = start - (uintptr_t)count * 8 - 0x20000;
                     if (low < 0x10000) low = 0x10000;
 
                     for (uintptr_t cand = start - 8; cand >= low; cand -= 8) {
+                        if (cand < 16) break;
                         uintptr_t sv = 0;
-                        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(cand + idx * 8), &sv, 8, 0)) {
-                            if (cand < 16) break;
-                            continue;
-                        }
-                        if (!looks_like_stub(sv)) {
-                            if (cand < 16) break;
-                            continue;
-                        }
+                        if (!safe_read((void*)(cand + idx * 8), &sv, 8)) continue;
+                        if (!looks_like_stub(sv)) continue;
+
                         int good = 0, checked = 0;
                         for (int k = 0; k < 16 && k < count; k++) {
                             uintptr_t s2 = 0;
-                            if (ReadProcessMemory(GetCurrentProcess(), (void*)(cand + k * 8), &s2, 8, 0) &&
-                                looks_like_stub(s2))
+                            if (safe_read((void*)(cand + k * 8), &s2, 8) && looks_like_stub(s2))
                                 good++;
                             checked++;
                         }
-                        if (good >= (checked / 2)) {
+                        if (checked > 0 && good >= (checked / 2)) {
                             farr = cand;
                             L("resolve: FOUND farr=%p offset=0x%llX",
                               (void*)farr, (unsigned long long)(start - farr));
                             break;
                         }
-                        if (cand < 16) break;
                     }
 
                     if (!farr) {
                         uintptr_t guess = start - (uintptr_t)count * 8;
                         uintptr_t sv = 0;
                         unsigned char sb[24] = {0};
-                        ReadProcessMemory(GetCurrentProcess(), (void*)(guess + idx * 8), &sv, 8, 0);
-                        ReadProcessMemory(GetCurrentProcess(), (void*)sv, sb, 23, 0);
+                        safe_read((void*)(guess + idx * 8), &sv, 8);
+                        safe_read((void*)sv, sb, 23);
                         L("resolve: NOT FOUND guess=%p sv=%p bytes=%02X %02X %02X %02X",
                           (void*)guess, (void*)sv, sb[0], sb[1], sb[2], sb[3]);
                     }
@@ -250,8 +269,8 @@ static int resolve_icalls() {
     char cb[256];
     for (int i = 0; i < count; i++) {
         uintptr_t nv = 0, svv = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(start + i * 8), &nv, 8, 0)) break;
-        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(farr + i * 8), &svv, 8, 0)) break;
+        if (!safe_read((void*)(start + i * 8), &nv, 8)) break;
+        if (!safe_read((void*)(farr + i * 8), &svv, 8)) break;
         if (!is_cstr_ptr(nv, cb, sizeof(cb))) continue;
         g_ent[g_nent].name = _strdup(cb);
         g_ent[g_nent].stub = svv;
@@ -341,10 +360,12 @@ static const char* g_boneNames[MAX_BONES] = {
     "LeftUpLeg", "LeftLeg", "LeftFoot",
     "RightUpLeg", "RightLeg", "RightFoot"
 };
+
 static int bone_index(const char* n) {
     for (int i = 0; i < MAX_BONES; i++) if (!strcmp(n, g_boneNames[i])) return i;
     return -1;
 }
+
 static const int g_skelPairs[][2] = {
     {0,1},{1,2},{2,3},{3,4},{4,5},
     {3,6},{6,7},{7,8},{8,9},
@@ -356,7 +377,9 @@ static const int g_nSkelPairs = sizeof(g_skelPairs)/sizeof(g_skelPairs[0]);
 
 static void collect_bones(void* go, void* tr, int depth, CharRec* cr) {
     if (!go || !tr || depth > 12 || cr->nBones >= MAX_BONES) return;
-    char nm[128]; void* sn = p_getname(go, 0); read_wstr(sn, nm, sizeof(nm));
+    char nm[128];
+    void* sn = p_getname(go, 0);
+    read_wstr(sn, nm, sizeof(nm));
     int bi = bone_index(nm);
     if (bi >= 0 && !cr->bones[bi].tr) {
         cr->bones[bi].tr = tr;
@@ -449,7 +472,9 @@ static void AddRootClassify(uintptr_t rva) {
     void* tr = (void*)rva;
     void* go = p_comp_go(tr, 0);
     if (!go) return;
-    char rn[128]; void* sn = p_getname(go, 0); read_wstr(sn, rn, sizeof(rn));
+    char rn[128];
+    void* sn = p_getname(go, 0);
+    read_wstr(sn, rn, sizeof(rn));
     if (strstr(rn, "Agent") || strstr(rn, "Bot") || strstr(rn, "BipedMap") ||
         strstr(rn, "RoleModel") || strstr(rn, "Spectator")) {
         L("TRNAME '%s'", rn);
@@ -604,7 +629,9 @@ static void InitMain() {
     void* rgo = g_localRootTr ? p_comp_go((void*)g_localRootTr, 0) : 0;
     g_localTeam = 0;
     if (rgo) {
-        char rn[128] = {0}; void* sn = p_getname(rgo, 0); read_wstr(sn, rn, sizeof(rn));
+        char rn[128] = {0};
+        void* sn = p_getname(rgo, 0);
+        read_wstr(sn, rn, sizeof(rn));
         if (!strcmp(rn, "Tr_Agent")) g_localTeam = 1;
         L("camera root name='%s' localTeam=%d", rn, g_localTeam);
     }
@@ -643,7 +670,9 @@ static void FillShared() {
         if (rt) {
             void* rgo = p_comp_go(rt, 0);
             if (rgo) {
-                char rn[128] = {0}; void* sn = p_getname(rgo, 0); read_wstr(sn, rn, sizeof(rn));
+                char rn[128] = {0};
+                void* sn = p_getname(rgo, 0);
+                read_wstr(sn, rn, sizeof(rn));
                 int was = g_inMatch;
                 g_inMatch = (!strcmp(rn, "Ct_Agent") || !strcmp(rn, "Tr_Agent")) ? 1 : 0;
                 g_localTeam = !strcmp(rn, "Tr_Agent") ? 1 : 0;
@@ -1107,8 +1136,6 @@ static DWORD WINAPI Worker(LPVOID) {
     return 0;
 }
 
-static HANDLE g_singleMutex = NULL;
-
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(h);
@@ -1117,7 +1144,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
         if (g_singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             CloseHandle(g_singleMutex);
             g_singleMutex = NULL;
-            return TRUE; // already injected, skip second copy
+            return TRUE;
         }
 
         InitializeCriticalSection(&g_cs);
