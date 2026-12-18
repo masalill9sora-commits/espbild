@@ -1,7 +1,7 @@
 // ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: dynamic icall resolver (ASCII + UTF-16 names), background scans,
-// batched root processing, single-instance mutex, SEH guards, throttled updates.
+// Patched: all memory reads use ReadProcessMemory (no SEH dependency),
+// dynamic icall resolver, background scans, single-instance mutex.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -30,8 +30,12 @@ static void L(const char* fmt, ...) {
     LeaveCriticalSection(&g_cs);
 }
 
+// Safe read via ReadProcessMemory (does NOT depend on SEH)
 static int safe_read(const void* p, void* out, size_t n) {
-    __try { memcpy(out, p, n); return 1; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    if (!p || !out || n == 0) return 0;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), p, out, n, &got)) return 0;
+    return got == n;
 }
 
 static void read_wstr(void* strObj, char* out, int cap) {
@@ -65,28 +69,23 @@ static int is_readable(DWORD prot) {
            p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
 }
 
+// Read ASCII C-string via ReadProcessMemory (safe, no SEH)
 static int is_ascii_str(uintptr_t va, char* buf, int cap) {
-    if (va < 0x10000) return 0;
+    if (va < 0x10000 || !buf || cap < 4) return 0;
     buf[0] = 0;
-    __try {
-        const char* p = (const char*)va;
-        int i = 0;
-        while (i < cap - 1) {
-            char c = p[i];
-            if (c == 0) break;
-            if ((unsigned char)c < 32 || (unsigned char)c > 126) return 0;
-            buf[i] = c;
-            i++;
-        }
-        buf[i] = 0;
-        if (i < 3) return 0;
-        return 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (void*)va, buf, cap - 1, &got) || got < 3) return 0;
+    buf[cap - 1] = 0;
+    int len = 0;
+    for (int i = 0; i < cap - 1 && buf[i]; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c < 32 || c > 126) return 0;
+        len++;
     }
+    if (len < 3 || len >= cap - 1) return 0;
+    return 1;
 }
 
-// Reads either a raw ASCII C-string or an Il2CppString* (UTF-16 at +0x14)
 static int read_name_ptr(uintptr_t va, char* out, int cap) {
     out[0] = 0;
     if (va < 0x10000) return 0;
@@ -115,6 +114,7 @@ static int looks_like_stub(uintptr_t va) {
 }
 
 #define CHUNK 0x400000
+#define SCAN_TIME_LIMIT_MS 4000
 
 static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int* outIdx) {
     char cb[256];
@@ -168,6 +168,8 @@ static int resolve_icalls() {
     }
     size_t tlen = (size_t)tl;
 
+    ULONGLONG scanStart = GetTickCount64();
+
     uintptr_t occ[64]; int nocc = 0;
     SYSTEM_INFO si; GetSystemInfo(&si);
     uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
@@ -209,24 +211,15 @@ static int resolve_icalls() {
     }
     g_nocc = nocc;
 
-    // Heap copies (MEM_PRIVATE) first, then the rest
-    uintptr_t order[64]; int nOrder = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < nocc; i++) {
-            MEMORY_BASIC_INFORMATION mbi;
-            DWORD type = 0;
-            if (VirtualQuery((void*)occ[i], &mbi, sizeof(mbi))) type = mbi.Type;
-            if ((pass == 0 && type == MEM_PRIVATE) || (pass == 1 && type != MEM_PRIVATE)) {
-                if (nOrder < 64) order[nOrder++] = occ[i];
-            }
-        }
-    }
-
     uintptr_t farr = 0, start = 0, end = 0;
     int idx = 0;
 
     addr = (uintptr_t)si.lpMinimumApplicationAddress;
     while (addr < maxa && !farr) {
+        if (GetTickCount64() - scanStart > SCAN_TIME_LIMIT_MS) {
+            L("resolve: time limit reached");
+            break;
+        }
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
         uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
@@ -240,8 +233,8 @@ static int resolve_icalls() {
                 for (SIZE_T i = 0; i < nq && !farr; i++) {
                     uintptr_t v = q[i];
                     int hit = 0;
-                    for (int k = 0; k < nOrder; k++) {
-                        if (v == order[k]) { hit = 1; break; }
+                    for (int k = 0; k < nocc; k++) {
+                        if (v == occ[k]) { hit = 1; break; }
                     }
                     if (!hit) continue;
 
@@ -253,7 +246,6 @@ static int resolve_icalls() {
                     L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
                       (void*)refVa, count, idx, (void*)start, (void*)end);
 
-                    // Classic offset
                     if (start > 0x6CC0) {
                         uintptr_t classic = start - 0x6CC0;
                         uintptr_t sv = 0;
@@ -264,9 +256,9 @@ static int resolve_icalls() {
                         }
                     }
 
-                    // Dynamic backward search
-                    uintptr_t low = start - (uintptr_t)count * 8 - 0x20000;
-                    if (low < 0x10000) low = 0x10000;
+                    uintptr_t low = (start > (uintptr_t)count * 8 + 0x20000)
+                                        ? (start - (uintptr_t)count * 8 - 0x20000)
+                                        : 0x10000;
 
                     for (uintptr_t cand = start - 8; cand >= low; cand -= 8) {
                         if (cand < 16) break;
@@ -1061,8 +1053,7 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (InterlockedCompareExchange(&g_inHook, 1, 0) == 0) {
-        __try { RenderImGuiFrame(sc); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { L("present exception %08lX", GetExceptionCode()); }
+        RenderImGuiFrame(sc);
         InterlockedExchange(&g_inHook, 0);
     }
     return g_origPresent(sc, sync, flags);
