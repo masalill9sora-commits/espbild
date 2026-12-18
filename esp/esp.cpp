@@ -1,7 +1,7 @@
 // ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: stub-based icall resolver + string fallback, ReadProcessMemory only,
-// page-safe string reads, background scans, single-instance mutex.
+// Patched: il2cpp_resolve_icall export support, stub scan RWX/RW/RX,
+// full pointer scan with header targets + debug dumps, no SEH dependency.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -64,6 +64,10 @@ static int g_nocc = 0;
 static uintptr_t g_stubs[20000];
 static int g_nstubs = 0;
 
+typedef void* (*il2cpp_resolve_icall_t)(const char*);
+static il2cpp_resolve_icall_t p_il2cpp_resolve_icall = nullptr;
+static int g_use_export = 0;
+
 static int is_readable(DWORD prot) {
     if (prot & PAGE_GUARD) return 0;
     DWORD p = prot & 0xFF;
@@ -104,7 +108,6 @@ static int read_name_ptr(uintptr_t va, char* out, int cap) {
     out[0] = 0;
     if (va < 0x10000) return 0;
     if (is_ascii_str(va, out, cap)) return 1;
-
     char tmp[256];
     read_wstr((void*)va, tmp, sizeof(tmp));
     if (tmp[0] && strlen(tmp) >= 3) {
@@ -139,7 +142,6 @@ static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int*
         if (!read_name_ptr(v, cb, sizeof(cb))) break;
         start -= 8; back++;
     }
-
     uintptr_t end = refVa + 8;
     int fwd = 0;
     for (int i = 0; i < 20000; i++) {
@@ -148,7 +150,6 @@ static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int*
         if (!read_name_ptr(v, cb, sizeof(cb))) break;
         end += 8; fwd++;
     }
-
     int total = back + 1 + fwd;
     if (total < 8) return 0;
     *outStart = start;
@@ -183,7 +184,6 @@ static void scan_buffer_for_stubs(unsigned char* buf, SIZE_T size, uintptr_t bas
         } else if (buf[i] == 0x48 && buf[i + 1] == 0xB8) {
             if (buf[i + 10] != 0xFF || buf[i + 11] != 0xE0) continue;
         } else continue;
-
         uintptr_t va = base + i;
         if (looks_like_stub(va)) {
             if (g_nstubs < 20000) g_stubs[g_nstubs++] = va;
@@ -211,7 +211,6 @@ static int try_ref_stub(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd,
         if (!is_stub_addr(v)) break;
         start -= 8; back++;
     }
-
     uintptr_t end = refVa + 8;
     int fwd = 0;
     for (int i = 0; i < 20000; i++) {
@@ -220,7 +219,6 @@ static int try_ref_stub(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd,
         if (!is_stub_addr(v)) break;
         end += 8; fwd++;
     }
-
     int total = back + 1 + fwd;
     if (total < 8) return 0;
     *outStart = start;
@@ -281,10 +279,8 @@ static int find_name_array_near_farr(uintptr_t farr, int count, uintptr_t* outNa
             return 1;
         }
     }
-
     uintptr_t low = (farr > 0x40000) ? (farr - 0x40000) : 0x10000;
     uintptr_t high = farr + 0x40000;
-    L("stub-resolve: scanning around farr for name array...");
     for (uintptr_t addr = low; addr < high; addr += 8) {
         uintptr_t v = 0;
         if (!safe_read((void*)addr, &v, 8)) continue;
@@ -304,57 +300,36 @@ static int find_name_array_near_farr(uintptr_t farr, int count, uintptr_t* outNa
 }
 
 static int resolve_via_stubs(uintptr_t* outFarr, uintptr_t* outNameArr, int* outCount) {
-    if (!g_nstubs) return 0;
+    if (g_nstubs < 8) return 0;
     qsort(g_stubs, g_nstubs, sizeof(uintptr_t), cmp_u64);
     L("stub-resolve: %d stubs collected", g_nstubs);
-
     SYSTEM_INFO si; GetSystemInfo(&si);
     uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
     char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!buf) return 0;
-
     uintptr_t farr = 0; int count = 0;
 
-    // Pass 1: RWX
     uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
     while (addr < maxa && !farr) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
         uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
         DWORD p = mbi.Protect & 0xFF;
-        if (mbi.State == MEM_COMMIT && p == PAGE_EXECUTE_READWRITE && size <= 0x40000000) {
+        if (mbi.State == MEM_COMMIT &&
+            (p == PAGE_EXECUTE_READWRITE || p == PAGE_READWRITE || p == PAGE_EXECUTE_READ) &&
+            size <= 0x40000000) {
             if (try_find_farr_from_stubs(base, size, buf, &farr, &count)) break;
         }
         addr = base + size;
     }
-
-    // Pass 2: RW
-    if (!farr) {
-        addr = (uintptr_t)si.lpMinimumApplicationAddress;
-        while (addr < maxa && !farr) {
-            MEMORY_BASIC_INFORMATION mbi;
-            if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
-            uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
-            DWORD p = mbi.Protect & 0xFF;
-            if (mbi.State == MEM_COMMIT && p == PAGE_READWRITE && size <= 0x40000000) {
-                if (try_find_farr_from_stubs(base, size, buf, &farr, &count)) break;
-            }
-            addr = base + size;
-        }
-    }
-
     if (!farr) { L("stub-resolve: farr not found"); VirtualFree(buf, 0, MEM_RELEASE); return 0; }
-
     uintptr_t nameArr = 0;
     if (!find_name_array_near_farr(farr, count, &nameArr)) {
         L("stub-resolve: nameArr not found");
         VirtualFree(buf, 0, MEM_RELEASE);
         return 0;
     }
-
-    *outFarr = farr;
-    *outNameArr = nameArr;
-    *outCount = count;
+    *outFarr = farr; *outNameArr = nameArr; *outCount = count;
     VirtualFree(buf, 0, MEM_RELEASE);
     return 1;
 }
@@ -391,22 +366,44 @@ static int resolve_icalls() {
     FreeIcalls();
     g_nocc = 0;
     g_nstubs = 0;
+    g_use_export = 0;
+
+    // 0) Check il2cpp_resolve_icall export
+    HMODULE hUnity = GetModuleHandleW(L"GameAssembly.dll");
+    if (!hUnity) hUnity = GetModuleHandleW(L"UnityPlayer.dll");
+    if (hUnity) {
+        p_il2cpp_resolve_icall = (il2cpp_resolve_icall_t)GetProcAddress(hUnity, "il2cpp_resolve_icall");
+        L("resolve: GameAssembly/UnityPlayer=%p il2cpp_resolve_icall=%p",
+          (void*)hUnity, (void*)p_il2cpp_resolve_icall);
+        if (p_il2cpp_resolve_icall) {
+            void* test = p_il2cpp_resolve_icall("UnityEngine.Camera::get_main");
+            L("resolve: il2cpp_resolve_icall test -> %p", test);
+            if (test) {
+                g_use_export = 1;
+                L("resolve: USING il2cpp_resolve_icall export");
+                return 1;
+            }
+        }
+    } else {
+        L("resolve: GameAssembly/UnityPlayer module not found");
+    }
 
     SYSTEM_INFO si; GetSystemInfo(&si);
     uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
     char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!buf) { L("resolve: VirtualAlloc failed"); return 0; }
 
-    // 1) Collect stubs from RWX + RW regions first
-    L("resolve: scanning RWX/RW for stubs...");
+    // 1) Collect stubs from RWX/RW/RX
+    L("resolve: scanning RWX/RW/RX for stubs...");
     ULONGLONG t0 = GetTickCount64();
     uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
-    while (addr < maxa && g_nstubs < 15000 && GetTickCount64() - t0 < 6000) {
+    while (addr < maxa && g_nstubs < 15000 && GetTickCount64() - t0 < 8000) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
         uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
         DWORD p = mbi.Protect & 0xFF;
-        if (mbi.State == MEM_COMMIT && (p == PAGE_EXECUTE_READWRITE || p == PAGE_READWRITE) &&
+        if (mbi.State == MEM_COMMIT &&
+            (p == PAGE_EXECUTE_READWRITE || p == PAGE_READWRITE || p == PAGE_EXECUTE_READ) &&
             size <= 0x40000000) {
             int added = scan_region_for_stubs(base, size, buf);
             if (added > 0) L("resolve: stubs region %p +%d (total=%d)", (void*)base, added, g_nstubs);
@@ -426,7 +423,7 @@ static int resolve_icalls() {
         }
     }
 
-    // 2) Fallback: string scan + pointer-to-string scan
+    // 2) String scan + full pointer scan
     L("resolve: fallback to string scan...");
     char target[64]; int tl = 0;
     {
@@ -475,60 +472,82 @@ static int resolve_icalls() {
     g_nocc = nocc;
     if (!nocc) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
 
-    uintptr_t rbase[64]; uintptr_t rsize[64]; int nreg = 0;
+    // Build target list: occ[k] and headers
+    uintptr_t targets[64 * 5]; int ntargets = 0;
     for (int i = 0; i < nocc; i++) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((void*)occ[i], &mbi, sizeof(mbi))) continue;
-        uintptr_t b = (uintptr_t)mbi.BaseAddress, s = mbi.RegionSize;
-        if (s > 0x4000000) continue;
-        int dup = 0;
-        for (int j = 0; j < nreg; j++) if (rbase[j] == b) { dup = 1; break; }
-        if (!dup && nreg < 64) { rbase[nreg] = b; rsize[nreg] = s; nreg++; }
+        targets[ntargets++] = occ[i];
+        targets[ntargets++] = occ[i] - 0x10;
+        targets[ntargets++] = occ[i] - 0x14;
+        targets[ntargets++] = occ[i] - 0x18;
+        targets[ntargets++] = occ[i] - 0x20;
     }
 
+    // Full scan for pointers to targets
+    L("resolve: full pointer scan...");
     uintptr_t farr = 0, start = 0, end = 0; int idx = 0;
-    for (int r = 0; r < nreg && !farr; r++) {
-        for (uintptr_t off = 0; off < rsize[r] && !farr; off += CHUNK) {
-            SIZE_T want = (rsize[r] - off > CHUNK) ? CHUNK : (SIZE_T)(rsize[r] - off);
-            SIZE_T got = 0;
-            if (!ReadProcessMemory(GetCurrentProcess(), (void*)(rbase[r] + off), buf, want, &got)) continue;
-            SIZE_T nq = got / 8;
-            uintptr_t* q = (uintptr_t*)buf;
-            for (SIZE_T i = 0; i < nq && !farr; i++) {
-                uintptr_t v = q[i];
-                int hit = 0;
-                for (int k = 0; k < nocc; k++) if (v == occ[k]) { hit = 1; break; }
-                if (!hit) continue;
-                uintptr_t refVa = rbase[r] + off + i * 8;
-                int cnt = try_ref(refVa, &start, &end, &idx);
-                if (cnt <= 0) continue;
-                int count = (int)((end - start) / 8);
-                L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
-                  (void*)refVa, count, idx, (void*)start, (void*)end);
-                if (start > 0x6CC0) {
-                    uintptr_t classic = start - 0x6CC0;
-                    uintptr_t sv = 0;
-                    if (safe_read((void*)(classic + (uintptr_t)idx * 8), &sv, 8) && looks_like_stub(sv)) {
-                        farr = classic;
-                        L("resolve: FOUND classic farr=%p", (void*)farr);
-                        break;
+    int hits = 0;
+    ULONGLONG t1 = GetTickCount64();
+    addr = (uintptr_t)si.lpMinimumApplicationAddress;
+    while (addr < maxa && !farr) {
+        if (GetTickCount64() - t1 > 20000) { L("resolve: full scan time limit"); break; }
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
+        uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && is_readable(mbi.Protect) && size <= 0x40000000) {
+            for (uintptr_t off = 0; off < size && !farr; off += CHUNK) {
+                SIZE_T want = (size - off > CHUNK) ? CHUNK : (SIZE_T)(size - off);
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got) || got < 8) continue;
+                SIZE_T nq = got / 8;
+                uintptr_t* q = (uintptr_t*)buf;
+                for (SIZE_T i = 0; i < nq && !farr; i++) {
+                    uintptr_t v = q[i];
+                    int hit = 0;
+                    for (int k = 0; k < ntargets; k++) if (v == targets[k]) { hit = 1; break; }
+                    if (!hit) continue;
+                    hits++;
+                    uintptr_t refVa = base + off + i * 8;
+                    if (hits <= 20) {
+                        L("resolve: HIT refVa=%p val=%p (region %p)", (void*)refVa, (void*)v, (void*)base);
+                        uintptr_t dump[16];
+                        if (safe_read((void*)(refVa - 0x40), dump, sizeof(dump))) {
+                            L("  dump: %016llX %016llX %016llX %016llX",
+                              (unsigned long long)dump[0], (unsigned long long)dump[1],
+                              (unsigned long long)dump[2], (unsigned long long)dump[3]);
+                            L("  dump2: %016llX %016llX %016llX %016llX",
+                              (unsigned long long)dump[4], (unsigned long long)dump[5],
+                              (unsigned long long)dump[6], (unsigned long long)dump[7]);
+                        }
+                    }
+                    int cnt = try_ref(refVa, &start, &end, &idx);
+                    if (cnt > 0) {
+                        int count = (int)((end - start) / 8);
+                        L("resolve: ref=%p count=%d idx=%d start=%p end=%p",
+                          (void*)refVa, count, idx, (void*)start, (void*)end);
+                        if (start > 0x6CC0) {
+                            uintptr_t classic = start - 0x6CC0;
+                            uintptr_t sv = 0;
+                            if (safe_read((void*)(classic + (uintptr_t)idx * 8), &sv, 8) && looks_like_stub(sv)) {
+                                farr = classic;
+                                L("resolve: FOUND classic farr=%p", (void*)farr);
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
+        addr = base + size;
     }
+    L("resolve: full scan hits=%d took=%llums", hits, GetTickCount64() - t1);
 
-    if (!farr) {
-        L("resolve: farr not found");
-        VirtualFree(buf, 0, MEM_RELEASE);
-        return 0;
-    }
-
-    int count = (int)((end - start) / 8);
-    if (build_from_arrays(start, farr, count)) {
-        VirtualFree(buf, 0, MEM_RELEASE);
-        L("resolve: SUCCESS via strings nent=%d count=%d", g_nent, count);
-        return 1;
+    if (farr) {
+        int count = (int)((end - start) / 8);
+        if (build_from_arrays(start, farr, count)) {
+            VirtualFree(buf, 0, MEM_RELEASE);
+            L("resolve: SUCCESS via strings nent=%d count=%d", g_nent, count);
+            return 1;
+        }
     }
 
     VirtualFree(buf, 0, MEM_RELEASE);
@@ -849,22 +868,38 @@ static void InitMain() {
     g_mainTid = GetCurrentThreadId();
     L("InitMain tid=%lu", g_mainTid);
 
-    if (!g_ent) { L("icalls not resolved yet"); return; }
+    if (!g_ent && !g_use_export) { L("icalls not resolved yet"); return; }
 
     static int resolved = 0;
     if (!resolved) {
-        p_getmain = (fn0)S("UnityEngine.Camera::get_main");
-        p_getname = (fn1)S("UnityEngine.Object::GetName");
-        p_comp_tr = (fn1)S("UnityEngine.Component::get_transform");
-        p_comp_go = (fn1)S("UnityEngine.Component::get_gameObject");
-        p_activeinh = (fn1)S("UnityEngine.GameObject::get_activeInHierarchy");
-        p_childcount = (fn1)S("UnityEngine.Transform::get_childCount");
-        p_getchild = (fn_getchild)S("UnityEngine.Transform::GetChild");
-        p_getroot = (fn1)S("UnityEngine.Transform::GetRoot");
-        p_getpos = (fn_pos)S("UnityEngine.Transform::get_position_Injected");
-        p_w2c = (fn_mat)S("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
-        p_proj = (fn_mat)S("UnityEngine.Camera::get_projectionMatrix_Injected");
-        p_l2w = (fn_mat)S("UnityEngine.Transform::get_localToWorldMatrix_Injected");
+        if (g_use_export && p_il2cpp_resolve_icall) {
+            p_getmain = (fn0)p_il2cpp_resolve_icall("UnityEngine.Camera::get_main");
+            p_getname = (fn1)p_il2cpp_resolve_icall("UnityEngine.Object::GetName");
+            p_comp_tr = (fn1)p_il2cpp_resolve_icall("UnityEngine.Component::get_transform");
+            p_comp_go = (fn1)p_il2cpp_resolve_icall("UnityEngine.Component::get_gameObject");
+            p_activeinh = (fn1)p_il2cpp_resolve_icall("UnityEngine.GameObject::get_activeInHierarchy");
+            p_childcount = (fn1)p_il2cpp_resolve_icall("UnityEngine.Transform::get_childCount");
+            p_getchild = (fn_getchild)p_il2cpp_resolve_icall("UnityEngine.Transform::GetChild");
+            p_getroot = (fn1)p_il2cpp_resolve_icall("UnityEngine.Transform::GetRoot");
+            p_getpos = (fn_pos)p_il2cpp_resolve_icall("UnityEngine.Transform::get_position_Injected");
+            p_w2c = (fn_mat)p_il2cpp_resolve_icall("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
+            p_proj = (fn_mat)p_il2cpp_resolve_icall("UnityEngine.Camera::get_projectionMatrix_Injected");
+            p_l2w = (fn_mat)p_il2cpp_resolve_icall("UnityEngine.Transform::get_localToWorldMatrix_Injected");
+            L("resolved via il2cpp_resolve_icall export");
+        } else {
+            p_getmain = (fn0)S("UnityEngine.Camera::get_main");
+            p_getname = (fn1)S("UnityEngine.Object::GetName");
+            p_comp_tr = (fn1)S("UnityEngine.Component::get_transform");
+            p_comp_go = (fn1)S("UnityEngine.Component::get_gameObject");
+            p_activeinh = (fn1)S("UnityEngine.GameObject::get_activeInHierarchy");
+            p_childcount = (fn1)S("UnityEngine.Transform::get_childCount");
+            p_getchild = (fn_getchild)S("UnityEngine.Transform::GetChild");
+            p_getroot = (fn1)S("UnityEngine.Transform::GetRoot");
+            p_getpos = (fn_pos)S("UnityEngine.Transform::get_position_Injected");
+            p_w2c = (fn_mat)S("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
+            p_proj = (fn_mat)S("UnityEngine.Camera::get_projectionMatrix_Injected");
+            p_l2w = (fn_mat)S("UnityEngine.Transform::get_localToWorldMatrix_Injected");
+        }
         L("resolved pointers: getmain=%p getname=%p compt=%p compgo=%p getpos=%p",
           (void*)p_getmain, (void*)p_getname, (void*)p_comp_tr, (void*)p_comp_go, (void*)p_getpos);
         if (!p_getmain || !p_comp_go || !p_getpos) { L("missing core icalls"); return; }
@@ -1325,7 +1360,7 @@ static DWORD WINAPI Worker(LPVOID) {
     while (1) {
         DWORD now = GetTickCount();
 
-        if (!g_ent && now - lastResolveTry >= 2000) {
+        if (!g_ent && !g_use_export && now - lastResolveTry >= 2000) {
             lastResolveTry = now;
             L("worker: resolve_icalls try...");
             if (resolve_icalls()) {
@@ -1333,7 +1368,7 @@ static DWORD WINAPI Worker(LPVOID) {
             }
         }
 
-        if (!g_init_done && g_ent && now - lastInitTry >= 1000) {
+        if (!g_init_done && (g_ent || g_use_export) && now - lastInitTry >= 1000) {
             lastInitTry = now;
             PostMessageW(game, WM_APP + 0x300, 0, 0);
         }
