@@ -1,6 +1,7 @@
-﻿// ================================================================================
+// ================================================================================
 // skesp - internal overlay ESP for StandKnife 4.0 (manual-mapped DLL)
-// Patched: heavy scans offloaded to worker thread + batching + cooldowns.
+// Patched: background scans, batched root processing, dynamic icall resolver,
+// single-instance mutex, parent==0 root check, throttled updates.
 // ================================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -51,10 +52,12 @@ static void read_wstr(void* strObj, char* out, int cap) {
 struct IcallEnt { char* name; uintptr_t stub; };
 static IcallEnt* g_ent = 0;
 static int g_nent = 0;
+
 static int is_readable(DWORD prot) {
     if (prot & PAGE_GUARD) return 0;
     DWORD p = prot & 0xFF;
-    return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+           p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
 }
 static int is_cstr_ptr(uintptr_t va, char* buf, int cap) {
     if (va < 0x10000) return 0;
@@ -74,36 +77,41 @@ static int looks_like_stub(uintptr_t va) {
     unsigned char b[24]; SIZE_T got = 0;
     if (va < 0x10000) return 0;
     if (!ReadProcessMemory(GetCurrentProcess(), (void*)va, b, 24, &got) || got < 23) return 0;
-    return b[0] == 0x49 && b[1] == 0xBA && b[10] == 0x49 && b[11] == 0xBB && b[20] == 0x41 && b[21] == 0xFF && b[22] == 0xE3;
+    if (b[0] == 0x49 && b[1] == 0xBA && b[10] == 0x49 && b[11] == 0xBB &&
+        b[20] == 0x41 && b[21] == 0xFF && b[22] == 0xE3)
+        return 1;
+    if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0)
+        return 2;
+    return 0;
 }
+
 #define CHUNK 0x400000
 static int try_ref(uintptr_t refVa, uintptr_t* outStart, uintptr_t* outEnd, int* outIdx) {
     char cb[256];
-    uintptr_t start = refVa, end = refVa + 8;
-    int ok = 0;
+    uintptr_t start = refVa;
+    int back = 0;
     for (int i = 0; i < 20000; i++) {
         uintptr_t v = 0;
         if (!ReadProcessMemory(GetCurrentProcess(), (void*)(start - 8), &v, 8, 0)) break;
         if (!is_cstr_ptr(v, cb, sizeof(cb))) break;
-        start -= 8; ok++;
+        start -= 8; back++;
     }
-    if (ok < 32) return 0;
-    ok = 0;
+    uintptr_t end = refVa + 8;
+    int fwd = 0;
     for (int i = 0; i < 20000; i++) {
         uintptr_t v = 0;
         if (!ReadProcessMemory(GetCurrentProcess(), (void*)end, &v, 8, 0)) break;
         if (!is_cstr_ptr(v, cb, sizeof(cb))) break;
-        end += 8; ok++;
+        end += 8; fwd++;
     }
-    if (ok < 32) return 0;
-    int idx = (int)((refVa - start) / 8);
-    uintptr_t cand = start - 0x6CC0 + idx * 8;
-    uintptr_t sv = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), (void*)cand, &sv, 8, 0)) return 0;
-    if (!looks_like_stub(sv)) return 0;
-    *outStart = start; *outEnd = end; *outIdx = idx;
-    return (int)((end - start) / 8);
+    int total = back + 1 + fwd;
+    if (total < 64) return 0;
+    *outStart = start;
+    *outEnd = end;
+    *outIdx = back;
+    return total;
 }
+
 static void FreeIcalls() {
     if (g_ent) {
         for (int i = 0; i < g_nent; i++) free(g_ent[i].name);
@@ -112,19 +120,26 @@ static void FreeIcalls() {
     }
     g_nent = 0;
 }
+
 static int resolve_icalls() {
     FreeIcalls();
+
     char target[64]; int tl = 0;
-    { const char* p1 = "UnityEngine."; const char* p2 = "Camera::get_main";
-      for (int i = 0; p1[i]; i++) target[tl++] = p1[i];
-      for (int i = 0; p2[i]; i++) target[tl++] = p2[i];
-      target[tl] = 0; }
+    {
+        const char* p1 = "UnityEngine.";
+        const char* p2 = "Camera::get_main";
+        for (int i = 0; p1[i]; i++) target[tl++] = p1[i];
+        for (int i = 0; p2[i]; i++) target[tl++] = p2[i];
+        target[tl] = 0;
+    }
     size_t tlen = (size_t)tl;
+
     uintptr_t occ[64]; int nocc = 0;
     SYSTEM_INFO si; GetSystemInfo(&si);
     uintptr_t maxa = (uintptr_t)si.lpMaximumApplicationAddress;
     char* buf = (char*)VirtualAlloc(0, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!buf) return 0;
+    if (!buf) { L("resolve: VirtualAlloc failed"); return 0; }
+
     uintptr_t addr = (uintptr_t)si.lpMinimumApplicationAddress;
     while (addr < maxa && nocc < 64) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -145,8 +160,12 @@ static int resolve_icalls() {
         }
         addr = base + size;
     }
+    L("resolve: nocc=%d", nocc);
     if (!nocc) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
-    uintptr_t farr = 0, start = 0, end = 0; int idx = 0;
+
+    uintptr_t farr = 0, start = 0, end = 0;
+    int idx = 0;
+
     addr = (uintptr_t)si.lpMinimumApplicationAddress;
     while (addr < maxa && !farr) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -159,25 +178,71 @@ static int resolve_icalls() {
                 if (!ReadProcessMemory(GetCurrentProcess(), (void*)(base + off), buf, want, &got)) continue;
                 SIZE_T nq = got / 8;
                 uintptr_t* q = (uintptr_t*)buf;
-                for (SIZE_T i = 0; i < nq; i++) {
+                for (SIZE_T i = 0; i < nq && !farr; i++) {
                     uintptr_t v = q[i];
                     int hit = 0;
-                    for (int k = 0; k < nocc; k++) if (v == occ[k]) { hit = 1; break; }
+                    for (int k = 0; k < nocc; k++) {
+                        if (v == occ[k]) { hit = 1; break; }
+                    }
                     if (!hit) continue;
+
                     int cnt = try_ref(base + off + i * 8, &start, &end, &idx);
-                    if (cnt > 0) {
-                        uintptr_t cand = start - 0x6CC0;
+                    if (cnt <= 0) continue;
+
+                    int count = (int)((end - start) / 8);
+                    L("resolve: try_ref cnt=%d count=%d idx=%d", cnt, count, idx);
+
+                    uintptr_t low = start - (uintptr_t)count * 8 - 0x8000;
+                    if (low < 0x10000) low = 0x10000;
+
+                    for (uintptr_t cand = start - 8; cand >= low; cand -= 8) {
                         uintptr_t sv = 0;
-                        if (ReadProcessMemory(GetCurrentProcess(), (void*)(cand + idx * 8), &sv, 8, 0) && looks_like_stub(sv)) {
-                            farr = cand; break;
+                        if (!ReadProcessMemory(GetCurrentProcess(), (void*)(cand + idx * 8), &sv, 8, 0)) {
+                            if (cand < 16) break;
+                            continue;
                         }
+                        if (!looks_like_stub(sv)) {
+                            if (cand < 16) break;
+                            continue;
+                        }
+                        int good = 0, checked = 0;
+                        for (int k = 0; k < 16 && k < count; k++) {
+                            uintptr_t s2 = 0;
+                            if (ReadProcessMemory(GetCurrentProcess(), (void*)(cand + k * 8), &s2, 8, 0) &&
+                                looks_like_stub(s2))
+                                good++;
+                            checked++;
+                        }
+                        if (good >= (checked / 2)) {
+                            farr = cand;
+                            L("resolve: FOUND farr=%p offset=0x%llX",
+                              (void*)farr, (unsigned long long)(start - farr));
+                            break;
+                        }
+                        if (cand < 16) break;
+                    }
+
+                    if (!farr) {
+                        uintptr_t guess = start - (uintptr_t)count * 8;
+                        uintptr_t sv = 0;
+                        unsigned char sb[24] = {0};
+                        ReadProcessMemory(GetCurrentProcess(), (void*)(guess + idx * 8), &sv, 8, 0);
+                        ReadProcessMemory(GetCurrentProcess(), (void*)sv, sb, 23, 0);
+                        L("resolve: NOT FOUND guess=%p sv=%p bytes=%02X %02X %02X %02X",
+                          (void*)guess, (void*)sv, sb[0], sb[1], sb[2], sb[3]);
                     }
                 }
             }
         }
         addr = base + size;
     }
-    if (!farr) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+
+    if (!farr) {
+        L("resolve: farr not found");
+        VirtualFree(buf, 0, MEM_RELEASE);
+        return 0;
+    }
+
     int count = (int)((end - start) / 8);
     g_ent = (IcallEnt*)calloc(count, sizeof(IcallEnt));
     if (!g_ent) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
@@ -193,8 +258,10 @@ static int resolve_icalls() {
         g_nent++;
     }
     VirtualFree(buf, 0, MEM_RELEASE);
+    L("resolve: done nent=%d count=%d", g_nent, count);
     return g_nent > 0;
 }
+
 static uintptr_t S(const char* name) {
     for (int i = 0; i < g_nent; i++) if (!strcmp(g_ent[i].name, name)) return g_ent[i].stub;
     return 0;
@@ -207,17 +274,18 @@ typedef void* (*fn_getchild)(void*, int, void*);
 typedef void  (*fn_pos)(void*, float*, void*);
 typedef void  (*fn_mat)(void*, float*, void*);
 
-static fn0 p_getmain; static fn1 p_getname, p_comp_tr, p_comp_go, p_childcount, p_getroot, p_activeinh; static fn_getchild p_getchild;
-static fn_pos p_getpos; static fn_mat p_w2c, p_proj, p_l2w;
+static fn0 p_getmain;
+static fn1 p_getname, p_comp_tr, p_comp_go, p_childcount, p_getroot, p_activeinh;
+static fn_getchild p_getchild;
+static fn_pos p_getpos;
+static fn_mat p_w2c, p_proj, p_l2w;
 
 static void* g_gameHwnd;
 static DWORD g_mainTid = 0;
-static void* g_overlayHwnd;
 static WNDPROC g_oldProc;
 static volatile LONG g_init_done = 0;
 static volatile LONG g_update_req = 0;
 static volatile LONG g_update_busy = 0;
-static volatile LONG g_rescan_req = 0;
 
 // ================= shared snapshot =================
 #define MAX_AGENTS 32
@@ -255,8 +323,10 @@ struct CharRec {
     int nBones;
     BoneRec bones[MAX_BONES];
 };
-static AgentRec g_agents[MAX_AGENTS]; static int g_nAgents = 0;
-static CharRec g_chars[24]; static int g_nChars = 0;
+static AgentRec g_agents[MAX_AGENTS];
+static int g_nAgents = 0;
+static CharRec g_chars[24];
+static int g_nChars = 0;
 static void* g_localRootTr = 0;
 static int g_localTeam = 0;
 static uintptr_t g_tr_klass = 0, g_vtable_ref = 0;
@@ -344,7 +414,8 @@ static int FindRootTransforms(uintptr_t* out, int maxout) {
         if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
         uintptr_t base = (uintptr_t)mbi.BaseAddress, size = mbi.RegionSize;
         DWORD p = mbi.Protect & 0xFF;
-        if (mbi.State == MEM_COMMIT && (p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE) && size >= 0x10000 && size <= 0x40000000) {
+        if (mbi.State == MEM_COMMIT && (p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE) &&
+            size >= 0x10000 && size <= 0x40000000) {
             for (uintptr_t off = 0; off < size && nroots < maxout; off += cap) {
                 SIZE_T want = (size - off > cap) ? cap : (SIZE_T)(size - off);
                 SIZE_T got = 0;
@@ -379,7 +450,8 @@ static void AddRootClassify(uintptr_t rva) {
     void* go = p_comp_go(tr, 0);
     if (!go) return;
     char rn[128]; void* sn = p_getname(go, 0); read_wstr(sn, rn, sizeof(rn));
-    if (strstr(rn, "Agent") || strstr(rn, "Bot") || strstr(rn, "BipedMap") || strstr(rn, "RoleModel") || strstr(rn, "Spectator")) {
+    if (strstr(rn, "Agent") || strstr(rn, "Bot") || strstr(rn, "BipedMap") ||
+        strstr(rn, "RoleModel") || strstr(rn, "Spectator")) {
         L("TRNAME '%s'", rn);
     }
     if (!strcmp(rn, "Ct_Agent") || !strcmp(rn, "Tr_Agent")) {
@@ -391,7 +463,7 @@ static void AddRootClassify(uintptr_t rva) {
             a->team = (rn[0] == 'C') ? 0 : 1;
             a->local = 0;
             a->charIdx = -1;
-            strncpy(a->label, rn, sizeof(a->label)-1);
+            strncpy(a->label, rn, sizeof(a->label) - 1);
         }
     } else if (!strcmp(rn, "Character_BipedMap")) {
         for (int i = 0; i < g_nChars; i++) if (g_chars[i].tr == tr) return;
@@ -408,9 +480,13 @@ static void AddRootClassify(uintptr_t rva) {
 
 static void PairChars() {
     float apos[MAX_AGENTS][3]; float cpos[24][3];
-    for (int i = 0; i < g_nAgents; i++) { apos[i][0]=apos[i][1]=apos[i][2]=0; p_getpos(g_agents[i].tr, apos[i], 0); }
+    for (int i = 0; i < g_nAgents; i++) {
+        apos[i][0] = apos[i][1] = apos[i][2] = 0;
+        p_getpos(g_agents[i].tr, apos[i], 0);
+    }
     for (int i = 0; i < g_nChars; i++) {
-        cpos[i][0]=cpos[i][1]=cpos[i][2]=0; p_getpos(g_chars[i].tr, cpos[i], 0);
+        cpos[i][0] = cpos[i][1] = cpos[i][2] = 0;
+        p_getpos(g_chars[i].tr, cpos[i], 0);
         g_chars[i].isActive = 1;
         if (p_activeinh) g_chars[i].isActive = ((int)(intptr_t)p_activeinh(g_chars[i].go, 0)) & 1;
     }
@@ -418,8 +494,10 @@ static void PairChars() {
         float best = 2.5f; int bi = -1;
         float bestAny = 2.5f; int biAny = -1;
         for (int j = 0; j < g_nChars; j++) {
-            float dx = apos[i][0]-cpos[j][0], dy = apos[i][1]-cpos[j][1], dz = apos[i][2]-cpos[j][2];
-            float d = sqrtf(dx*dx+dy*dy+dz*dz);
+            float dx = apos[i][0] - cpos[j][0];
+            float dy = apos[i][1] - cpos[j][1];
+            float dz = apos[i][2] - cpos[j][2];
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
             if (d < bestAny) { bestAny = d; biAny = j; }
             if (g_chars[j].isActive && d < best) { best = d; bi = j; }
         }
@@ -437,11 +515,8 @@ static void RequestRescan() {
     InterlockedExchange(&g_scanReq, 1);
 }
 
-// Lightweight — only reads camera root + local team via icalls (fast).
-// Heavy memory scan is requested from worker thread.
 static void ScanRoots() {
     if (!g_tr_klass || !g_vtable_ref) return;
-
     void* cam = p_getmain ? p_getmain(0) : 0;
     void* ctr = (cam && p_comp_tr) ? p_comp_tr(cam, 0) : 0;
     void* lrt = (ctr && p_getroot) ? p_getroot(ctr, 0) : 0;
@@ -458,11 +533,9 @@ static void ScanRoots() {
         L("ScanRoots: camera root name='%s'", lrn);
     }
     L("ScanRoots: localRootTr=%p localTeam=%d inMatch=%d", g_localRootTr, g_localTeam, g_inMatch);
-
     RequestRescan();
 }
 
-// Processes bg scan results in batches — called from main thread only.
 static void ProcessBgScan() {
     if (InterlockedCompareExchange(&g_bgProcessing, 1, 0) != 0) return;
     if (!g_bgReady) { InterlockedExchange(&g_bgProcessing, 0); return; }
@@ -489,7 +562,6 @@ static void ProcessBgScan() {
         InterlockedExchange(&g_bgScanCount, 0);
         InterlockedExchange(&g_bgReady, 0);
     }
-
     InterlockedExchange(&g_bgProcessing, 0);
 }
 
@@ -513,18 +585,22 @@ static void InitMain() {
         p_w2c = (fn_mat)S("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
         p_proj = (fn_mat)S("UnityEngine.Camera::get_projectionMatrix_Injected");
         p_l2w = (fn_mat)S("UnityEngine.Transform::get_localToWorldMatrix_Injected");
-        L("resolved %d icalls", g_nent);
+        L("resolved pointers: getmain=%p getname=%p compt=%p compgo=%p getpos=%p",
+          (void*)p_getmain, (void*)p_getname, (void*)p_comp_tr, (void*)p_comp_go, (void*)p_getpos);
         if (!p_getmain || !p_comp_go || !p_getpos) { L("missing core icalls"); return; }
         resolved = 1;
     }
+
     void* cam = p_getmain(0);
     if (!cam) { L("Camera.main null, will retry"); return; }
     void* camTr = p_comp_tr(cam, 0);
     if (!camTr) { L("camTr null, will retry"); return; }
     g_localRootTr = p_getroot(camTr, 0);
     safe_read(camTr, &g_tr_klass, 8);
-    uintptr_t camNat = 0; safe_read((char*)camTr + 0x10, &camNat, 8);
+    uintptr_t camNat = 0;
+    safe_read((char*)camTr + 0x10, &camNat, 8);
     if (camNat) safe_read((void*)camNat, &g_vtable_ref, 8);
+
     void* rgo = g_localRootTr ? p_comp_go((void*)g_localRootTr, 0) : 0;
     g_localTeam = 0;
     if (rgo) {
@@ -534,12 +610,27 @@ static void InitMain() {
     }
     L("tr_klass=%llX vtable=%llX", (unsigned long long)g_tr_klass, (unsigned long long)g_vtable_ref);
     if (!g_tr_klass || !g_vtable_ref) return;
+
     ScanRoots();
     g_ok = 1;
     InterlockedExchange(&g_init_done, 1);
+    L("InitMain: setup complete");
 }
 
-static int w2s(const float* M, const float* P, int sw, int sh, const float* p, float* outX, float* outY);
+static int w2s(const float* M, const float* P, int sw, int sh, const float* p, float* outX, float* outY) {
+    float cx = p[0]*M[0] + p[1]*M[4] + p[2]*M[8] + M[12];
+    float cy = p[0]*M[1] + p[1]*M[5] + p[2]*M[9] + M[13];
+    float cz = p[0]*M[2] + p[1]*M[6] + p[2]*M[10] + M[14];
+    float cw = p[0]*M[3] + p[1]*M[7] + p[2]*M[11] + M[15];
+    float ox = cx*P[0] + cy*P[4] + cz*P[8] + cw*P[12];
+    float oy = cx*P[1] + cy*P[5] + cz*P[9] + cw*P[13];
+    float ow = cx*P[3] + cy*P[7] + cz*P[11] + cw*P[15];
+    if (ow <= 0.001f) return 0;
+    float nx = ox / ow, ny = oy / ow;
+    *outX = (nx * 0.5f + 0.5f) * (float)sw;
+    *outY = (1.0f - (ny * 0.5f + 0.5f)) * (float)sh;
+    return 1;
+}
 
 static void FillShared() {
     void* cam = p_getmain(0);
@@ -569,28 +660,31 @@ static void FillShared() {
     p_w2c(cam, w2c, 0);
     p_proj(cam, proj, 0);
     p_getpos(camTr, camPos, 0);
+
     RECT rc; GetClientRect((HWND)g_gameHwnd, &rc);
     int sw = rc.right - rc.left, sh = rc.bottom - rc.top;
     if (sw < 100 || sh < 100) { sw = 1920; sh = 1080; }
 
     static AgentSh tmp[MAX_AGENTS];
     memset(tmp, 0, sizeof(tmp));
-    int na = 0;
-    int activeNow = 0;
+    int na = 0, activeNow = 0;
+
     for (int i = 0; i < g_nAgents && na < MAX_AGENTS; i++) {
         AgentRec* a = &g_agents[i];
         if (!validate_transform(a->tr)) continue;
+
         int agActive = 1;
         if (p_activeinh && a->go) agActive = ((int)(intptr_t)p_activeinh(a->go, 0)) & 1;
+
         AgentSh* o = &tmp[na];
-        o->active = 0; o->team = a->team; o->local = (a->local || (void*)a->tr == g_localRootTr) ? 1 : 0;
-        strncpy(o->label, a->label, sizeof(o->label)-1);
+        o->active = 0;
+        o->team = a->team;
+        o->local = (a->local || (void*)a->tr == g_localRootTr) ? 1 : 0;
+        strncpy(o->label, a->label, sizeof(o->label) - 1);
         p_getpos(a->tr, o->feet, 0);
-        int chActive = 0;
+
         if (a->charIdx >= 0 && a->charIdx < g_nChars) {
             CharRec* cr = &g_chars[a->charIdx];
-            chActive = 1;
-            if (p_activeinh && cr->go) chActive = ((int)(intptr_t)p_activeinh(cr->go, 0)) & 1;
             int nb = 0;
             for (int k = 0; k < MAX_BONES; k++) {
                 if (cr->bones[k].tr && validate_transform(cr->bones[k].tr)) {
@@ -602,10 +696,6 @@ static void FillShared() {
         }
         o->active = agActive ? 1 : 0;
         if (o->active) activeNow++;
-        if ((g_tickCount % 1024) == 0) {
-            L("agent[%d] %s local=%d agActive=%d chActive=%d skel=%d active=%d",
-              i, a->label, a->local, agActive, chActive, o->hasSkel, o->active);
-        }
         na++;
     }
 
@@ -617,7 +707,6 @@ static void FillShared() {
     memcpy(g_sh.agents, tmp, sizeof(AgentSh) * na);
     InterlockedIncrement(&g_sh.seq);
 
-    // if no agents while in match, request a rescan with a cooldown
     static DWORD zeroSince = 0;
     if (g_inMatch && (na == 0 || activeNow == 0)) {
         DWORD now = GetTickCount();
@@ -652,66 +741,20 @@ static void ReadSnapshot() {
         LONG s1 = g_sh.seq;
         if (s1 & 1) { Sleep(0); continue; }
         int n = g_sh.nAgents;
-        if (n < 0) n = 0; if (n > MAX_AGENTS) n = MAX_AGENTS;
+        if (n < 0) n = 0;
+        if (n > MAX_AGENTS) n = MAX_AGENTS;
         memcpy(g_draw.w2c, g_sh.w2c, 64);
         memcpy(g_draw.proj, g_sh.proj, 64);
         memcpy(g_draw.camPos, g_sh.camPos, 12);
-        g_draw.sw = g_sh.sw; g_draw.sh = g_sh.sh; g_draw.localTeam = g_sh.localTeam; g_draw.nAgents = n;
+        g_draw.sw = g_sh.sw; g_draw.sh = g_sh.sh;
+        g_draw.localTeam = g_sh.localTeam;
+        g_draw.nAgents = n;
         memcpy(g_draw.agents, g_sh.agents, sizeof(AgentSh) * n);
         LONG s2 = g_sh.seq;
         if (s1 == s2 && !(s2 & 1)) { g_haveSnap = 1; return; }
     }
 }
 
-static int w2s(const float* M, const float* P, int sw, int sh, const float* p, float* outX, float* outY) {
-    float cx = p[0]*M[0] + p[1]*M[4] + p[2]*M[8] + M[12];
-    float cy = p[0]*M[1] + p[1]*M[5] + p[2]*M[9] + M[13];
-    float cz = p[0]*M[2] + p[1]*M[6] + p[2]*M[10] + M[14];
-    float cw = p[0]*M[3] + p[1]*M[7] + p[2]*M[11] + M[15];
-    float ox = cx*P[0] + cy*P[4] + cz*P[8] + cw*P[12];
-    float oy = cx*P[1] + cy*P[5] + cz*P[9] + cw*P[13];
-    float ow = cx*P[3] + cy*P[7] + cz*P[11] + cw*P[15];
-    if (ow <= 0.001f) return 0;
-    float nx = ox / ow, ny = oy / ow;
-    float sx = (nx * 0.5f + 0.5f) * (float)sw;
-    float sy = (1.0f - (ny * 0.5f + 0.5f)) * (float)sh;
-    *outX = sx; *outY = sy;
-    return 1;
-}
-
-// Legacy GDI surface — kept as fallback (not used when ImGui is active)
-static HDC g_memDC = 0;
-static HBITMAP g_hbmp = 0;
-static HGDIOBJ g_oldbmp = 0;
-static void* g_bits = 0;
-static int g_bw = 0, g_bh = 0;
-static HFONT g_font = 0;
-static HDC g_screenDC = 0;
-
-static int EnsureSurface(int W, int H) {
-    if (g_memDC && g_bw == W && g_bh == H) return 1;
-    if (g_memDC) {
-        SelectObject(g_memDC, g_oldbmp);
-        if (g_hbmp) DeleteObject(g_hbmp);
-        DeleteDC(g_memDC);
-        g_memDC = 0; g_hbmp = 0; g_bits = 0;
-    }
-    if (!g_screenDC) g_screenDC = GetDC(NULL);
-    g_memDC = CreateCompatibleDC(g_screenDC);
-    BITMAPINFO bmi; memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = W; bmi.bmiHeader.biHeight = -H;
-    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
-    g_bits = 0;
-    g_hbmp = CreateDIBSection(g_screenDC, &bmi, DIB_RGB_COLORS, &g_bits, NULL, 0);
-    if (!g_hbmp || !g_bits) return 0;
-    g_oldbmp = SelectObject(g_memDC, g_hbmp);
-    g_bw = W; g_bh = H;
-    if (!g_font) g_font = CreateFontA(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, "Tahoma");
-    return 1;
-}
-
-// ================= window proc & threads =================
 static LRESULT CALLBACK GameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_APP + 0x300) {
         if (!g_init_done) InitMain();
@@ -749,16 +792,31 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT
 
 static int InstallPresentHook() {
     WNDCLASSEXA wc; memset(&wc, 0, sizeof(wc));
-    wc.cbSize = sizeof(wc); wc.lpfnWndProc = DummyProc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "SKESPDummy";
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DummyProc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "SKESPDummy";
     RegisterClassExA(&wc);
+
     HWND dw = CreateWindowExA(0, "SKESPDummy", "", WS_POPUP, 0, 0, 8, 8, NULL, NULL, wc.hInstance, NULL);
     if (!dw) { L("dummy window failed"); return 0; }
+
     DXGI_SWAP_CHAIN_DESC sd; memset(&sd, 0, sizeof(sd));
-    sd.BufferCount = 1; sd.BufferDesc.Width = 8; sd.BufferDesc.Height = 8; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.OutputWindow = dw; sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    sd.BufferCount = 1;
+    sd.BufferDesc.Width = 8;
+    sd.BufferDesc.Height = 8;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = dw;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
     IDXGISwapChain* sc = 0; ID3D11Device* dev = 0; ID3D11DeviceContext* ctx = 0;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, NULL, &ctx);
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
+                                               D3D11_SDK_VERSION, &sd, &sc, &dev, NULL, &ctx);
     if (FAILED(hr) || !sc) { L("dummy swapchain failed hr=%08X", (unsigned)hr); DestroyWindow(dw); return 0; }
+
     void** vt = *(void***)sc;
     g_origPresent = (PresentFn)vt[8];
     DWORD oldp = 0;
@@ -769,6 +827,7 @@ static int InstallPresentHook() {
     } else {
         L("VirtualProtect vtable failed err=%lu", GetLastError());
     }
+
     sc->Release(); dev->Release(); ctx->Release();
     DestroyWindow(dw);
     return 1;
@@ -781,6 +840,7 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
         if (!g_ictx) return;
         L("present: device=%p ctx=%p", g_idev, g_ictx);
     }
+
     ID3D11Texture2D* bb = 0;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb)) || !bb) return;
     if (bb != g_bb) {
@@ -798,7 +858,8 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
-        io.IniFilename = NULL; io.LogFilename = NULL;
+        io.IniFilename = NULL;
+        io.LogFilename = NULL;
         ImGui::StyleColorsDark();
         if (GetFileAttributesA("C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES)
             io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 18.0f);
@@ -811,18 +872,23 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
 
     static bool prevIns = false;
     bool ins = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-    if (ins && !prevIns) { InterlockedXor(&g_menuVisible, 1); L("menu visible=%ld", g_menuVisible); }
+    if (ins && !prevIns) {
+        InterlockedXor(&g_menuVisible, 1);
+        L("menu visible=%ld", g_menuVisible);
+    }
     prevIns = ins;
 
     ImGuiIO& io = ImGui::GetIO();
     RECT rc; GetClientRect((HWND)g_gameHwnd, &rc);
     io.DisplaySize = ImVec2((float)(rc.right - rc.left), (float)(rc.bottom - rc.top));
+
     static LARGE_INTEGER freq = {0}, last = {0};
     if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&last); }
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     io.DeltaTime = (float)(now.QuadPart - last.QuadPart) / (float)freq.QuadPart;
     if (io.DeltaTime <= 0.0001f || io.DeltaTime > 0.2f) io.DeltaTime = 0.016f;
     last = now;
+
     POINT mp; GetCursorPos(&mp); ScreenToClient((HWND)g_gameHwnd, &mp);
     io.AddMousePosEvent((float)mp.x, (float)mp.y);
     bool curL = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -832,9 +898,11 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
     io.MouseDrawCursor = g_menuVisible ? true : false;
 
     static bool loggedTid = false;
-    if (!loggedTid) { loggedTid = true; L("present tid=%lu mainTid=%lu", GetCurrentThreadId(), g_mainTid); }
+    if (!loggedTid) {
+        loggedTid = true;
+        L("present tid=%lu mainTid=%lu", GetCurrentThreadId(), g_mainTid);
+    }
 
-    // Safety-net: if Present runs on the game main thread, update here (throttled)
     static DWORD lastUpd = 0;
     if (g_mainTid && GetCurrentThreadId() == g_mainTid && g_ok) {
         DWORD nu = GetTickCount();
@@ -852,14 +920,17 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
             for (int i = 0; i < g_draw.nAgents; i++) {
                 AgentSh* a = &g_draw.agents[i];
                 if (!a->active || a->local) continue;
+
                 int enemy = (a->team != g_draw.localTeam);
                 ImU32 col = enemy ? IM_COL32(255, 60, 60, 255) : IM_COL32(80, 170, 255, 255);
+
                 float pFeet[3] = { a->feet[0], a->feet[1], a->feet[2] };
                 float pHead[3] = { a->feet[0], a->feet[1] + 1.75f, a->feet[2] };
                 float fx, fy, hx, hy;
                 int okF = w2s(g_draw.w2c, g_draw.proj, W, H, pFeet, &fx, &fy);
                 int okH = w2s(g_draw.w2c, g_draw.proj, W, H, pHead, &hx, &hy);
                 if (!okF || !okH) continue;
+
                 float top = hy < fy ? hy : fy;
                 float bot = hy < fy ? fy : hy;
                 if (bot - top < 4) bot = top + 4;
@@ -867,13 +938,18 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
                 if (bw < 10) bw = 10;
                 float left = hx - bw * 0.5f, right = hx + bw * 0.5f;
                 if (right < -1000 || left > W + 1000 || bot < -1000 || top > H + 1000) continue;
+
                 dl->AddRect(ImVec2(left, top), ImVec2(right, bot), col, 0.0f, 0, 2.0f);
+
                 if (g_cfgSkel && a->hasSkel) {
                     float bx[MAX_BONES], by[MAX_BONES]; int bv[MAX_BONES];
-                    for (int k = 0; k < MAX_BONES; k++) bv[k] = w2s(g_draw.w2c, g_draw.proj, W, H, a->bones[k], &bx[k], &by[k]);
+                    for (int k = 0; k < MAX_BONES; k++)
+                        bv[k] = w2s(g_draw.w2c, g_draw.proj, W, H, a->bones[k], &bx[k], &by[k]);
                     for (int e = 0; e < g_nSkelPairs; e++) {
                         int a0 = g_skelPairs[e][0], b0 = g_skelPairs[e][1];
-                        if (bv[a0] && bv[b0]) dl->AddLine(ImVec2(bx[a0], by[a0]), ImVec2(bx[b0], by[b0]), IM_COL32(255,255,255,220), 1.2f);
+                        if (bv[a0] && bv[b0])
+                            dl->AddLine(ImVec2(bx[a0], by[a0]), ImVec2(bx[b0], by[b0]),
+                                        IM_COL32(255, 255, 255, 220), 1.2f);
                     }
                 }
                 if (g_cfgTracers) {
@@ -881,8 +957,10 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
                                 IM_COL32((col >> 0) & 0xFF, (col >> 8) & 0xFF, (col >> 16) & 0xFF, 180), 1.5f);
                 }
                 if (g_cfgName) {
-                    float ddx = a->feet[0]-g_draw.camPos[0], ddy = a->feet[1]-g_draw.camPos[1], ddz = a->feet[2]-g_draw.camPos[2];
-                    int dist = (int)(sqrtf(ddx*ddx+ddy*ddy+ddz*ddz) + 0.5f);
+                    float ddx = a->feet[0] - g_draw.camPos[0];
+                    float ddy = a->feet[1] - g_draw.camPos[1];
+                    float ddz = a->feet[2] - g_draw.camPos[2];
+                    int dist = (int)(sqrtf(ddx*ddx + ddy*ddy + ddz*ddz) + 0.5f);
                     char txt[64];
                     if (enemy) _snprintf(txt, sizeof(txt), "%s %dm", a->team == 0 ? "CT" : "T", dist);
                     else _snprintf(txt, sizeof(txt), "TEAM %dm", dist);
@@ -891,6 +969,7 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
             }
         }
     }
+
     if (g_menuVisible) {
         ImGui::SetNextWindowSize(ImVec2(280, 0), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("StandKnife ESP", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
@@ -902,10 +981,11 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
             ImGui::SliderFloat("Width", &g_cfgWidth, 0.20f, 1.00f, "%.2f");
             ImGui::Separator();
             ImGui::Text("Tracked: %d", g_draw.nAgents);
-            ImGui::Text("Insert: open/close");
+            ImGui::Text("F8 - rescan");
         }
         ImGui::End();
     }
+
     ImGui::Render();
     ID3D11RenderTargetView* rtv = g_rtv;
     g_ictx->OMSetRenderTargets(1, &rtv, NULL);
@@ -914,7 +994,8 @@ static void RenderImGuiFrame(IDXGISwapChain* sc) {
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (InterlockedCompareExchange(&g_inHook, 1, 0) == 0) {
-        __try { RenderImGuiFrame(sc); } __except (EXCEPTION_EXECUTE_HANDLER) { L("present exception %08lX", GetExceptionCode()); }
+        __try { RenderImGuiFrame(sc); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { L("present exception %08lX", GetExceptionCode()); }
         InterlockedExchange(&g_inHook, 0);
     }
     return g_origPresent(sc, sync, flags);
@@ -938,50 +1019,42 @@ static DWORD WINAPI Worker(LPVOID) {
         if (!game) Sleep(100);
     }
     if (!game) { L("no game window"); return 0; }
+
     g_gameHwnd = game;
     g_oldProc = (WNDPROC)SetWindowLongPtrW(game, GWLP_WNDPROC, (LONG_PTR)GameProc);
     L("worker: game hwnd=%p oldproc=%p", game, g_oldProc);
     if (!g_oldProc) return 0;
 
-    // hide old overlay windows from previous injections
     EnumWindows([](HWND h, LPARAM) -> BOOL {
         DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
         if (pid != GetCurrentProcessId()) return TRUE;
         char cls[64] = {0}; GetClassNameA(h, cls, 63);
-        if (!strcmp(cls, "SKESPOverlay")) { ShowWindow(h, SW_HIDE); }
+        if (!strcmp(cls, "SKESPOverlay")) ShowWindow(h, SW_HIDE);
         return TRUE;
     }, 0);
-
-    // Resolve icalls in background BEFORE posting init (so InitMain sees g_ent != null)
-    L("worker: resolving icalls...");
-    if (!resolve_icalls()) {
-        L("worker: resolve_icalls failed on first try, will retry");
-    } else {
-        L("worker: resolved %d icalls", g_nent);
-    }
 
     InstallPresentHook();
     PostMessageW(game, WM_APP + 0x300, 0, 0);
 
     DWORD lastInitTry = 0, lastPost = 0, lastHook = 0, lastResolveTry = 0;
     L("worker: waiting init");
+
     while (1) {
         DWORD now = GetTickCount();
 
-        // retry icall resolution if needed
         if (!g_ent && now - lastResolveTry >= 2000) {
             lastResolveTry = now;
-            L("worker: retry resolve_icalls");
-            if (resolve_icalls()) L("worker: resolved %d icalls", g_nent);
+            L("worker: resolve_icalls try...");
+            if (resolve_icalls()) {
+                L("worker: resolved %d icalls", g_nent);
+            }
         }
 
-        // retry init on main thread
         if (!g_init_done && g_ent && now - lastInitTry >= 1000) {
             lastInitTry = now;
             PostMessageW(game, WM_APP + 0x300, 0, 0);
         }
 
-        // background heavy scan
         if (InterlockedExchange(&g_scanReq, 0) != 0) {
             if (!g_bgReady && InterlockedExchange(&g_scanBusy, 1) == 0) {
                 static uintptr_t tmpBuf[60000];
@@ -998,7 +1071,6 @@ static DWORD WINAPI Worker(LPVOID) {
             }
         }
 
-        // rehook wndproc if game resets it
         if (now - lastHook >= 200) {
             lastHook = now;
             if (!IsWindow(game)) {
@@ -1024,7 +1096,6 @@ static DWORD WINAPI Worker(LPVOID) {
             }
         }
 
-        // Update positions on main thread every 50 ms
         if (g_init_done && (now - lastPost) >= 50) {
             lastPost = now;
             InterlockedExchange(&g_update_req, 0);
@@ -1036,14 +1107,25 @@ static DWORD WINAPI Worker(LPVOID) {
     return 0;
 }
 
+static HANDLE g_singleMutex = NULL;
+
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(h);
+
+        g_singleMutex = CreateMutexA(NULL, FALSE, "Local\\SKESP_SINGLE_INSTANCE");
+        if (g_singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(g_singleMutex);
+            g_singleMutex = NULL;
+            return TRUE; // already injected, skip second copy
+        }
+
         InitializeCriticalSection(&g_cs);
         char tmppath[MAX_PATH] = {0}, logpath[MAX_PATH] = {0};
         GetTempPathA(MAX_PATH, tmppath);
         _snprintf(logpath, MAX_PATH, "%sskesp.log", tmppath);
         g_log = _fsopen(logpath, "w", _SH_DENYNO);
+
         HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
         if (t) CloseHandle(t);
     }
